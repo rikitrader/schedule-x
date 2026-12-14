@@ -1,10 +1,15 @@
 import { describe, expect, it, vi } from 'vitest'
-import { brandAsset } from './brand'
+import { brandAsset, wcprLogo } from './brand'
 
 const assets = (body = 'css', type = 'text/css') => ({ fetch: vi.fn().mockResolvedValue(new Response(body, { headers: { 'content-type': type } })) })
 const get = (path: string, method = 'GET') => new Request(`https://calendar.example${path}`, { method })
 
 describe('WCPR brand kit serving', () => {
+  it('uses the mail.wcpr.pro wordmark as the logo', () => {
+    expect(wcprLogo('white')).toContain('src="/brand/logo/wcpr-wordmark-white.svg"')
+    expect(wcprLogo('black')).toContain('src="/brand/logo/wcpr-wordmark-black.svg"')
+  })
+
   it('serves the kit and manifest only on the WCPR tenant', async () => {
     const env = { BRAND_KIT: 'wcpr', ASSETS: assets() } as never
     expect((await brandAsset(get('/brand/tokens.css'), env))?.status).toBe(200)

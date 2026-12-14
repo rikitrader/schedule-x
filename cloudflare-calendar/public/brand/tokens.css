@@ -132,6 +132,7 @@
 .wcpr-icon.lg { width: var(--wcpr-icon-lg); height: var(--wcpr-icon-lg); }
 
 /* Page container: same gutters everywhere */
+.wcpr-page, .wcpr-appbar { box-sizing: border-box; }
 .wcpr-page { width: 100%; max-width: var(--wcpr-page-max); margin-inline: auto; padding-inline: max(var(--wcpr-gutter), env(safe-area-inset-left)) max(var(--wcpr-gutter), env(safe-area-inset-right)); }
 
 /* App header bar: logo left, app name, actions right */

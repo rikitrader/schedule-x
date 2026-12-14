@@ -20,6 +20,12 @@ Do not edit files here. Source: ~/projects/wcpr-brand. Update with `~/projects/w
 ```
 Use the `-white.svg` files on dark or red backgrounds. PNG fallbacks for email/PDF: `logo/wcpr-logo-black-480w.png`.
 
+Roof mark alone, no wordmark (hub launcher header): `logo/wcpr-roof-black.svg` / `-white.svg`, 2.08:1, size it by height.
+
+Wordmark alone, no roof (mail and calendar headers): `logo/wcpr-wordmark-black.svg` / `-white.svg`, 4.83:1, size it by height.
+
+Splash / 2FA screens can use the stacked logo (house over wordmark): `logo/wcpr-logo-stacked-white.svg` (also `-black`, and `wcpr-logo-stacked.svg` in currentColor). Size it by height.
+
 ## Icons
 `<svg class="wcpr-icon" aria-hidden="true"><use href="/brand/icons.svg#i-NAME"/></svg>`. Names are the `<symbol id="i-…">` entries in icons.svg.
 

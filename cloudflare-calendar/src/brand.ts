@@ -4,8 +4,8 @@ import { wcprKit, type Env } from './tenant'
 
 export const WCPR_RED = '#c8102e'
 export const wcprHead = `<link rel="stylesheet" href="/brand/tokens.css"><link rel="icon" href="/brand/app-icons/favicon.svg" type="image/svg+xml"><link rel="icon" href="/brand/app-icons/favicon.ico" sizes="any"><link rel="apple-touch-icon" href="/brand/app-icons/apple-touch-icon.png"><link rel="manifest" href="/manifest.webmanifest">`
-/** Inner markup for an `a.wcpr-logo`; white on the dark calendar header, black on light pages. */
-export const wcprLogo = (variant: 'white' | 'black') => `<img class="wcpr-logo-full" src="/brand/logo/wcpr-logo-${variant}.svg" alt="West Coast Precision Roofing"><img class="wcpr-logo-mark" src="/brand/logo/wcpr-mark-${variant}.svg" alt="">`
+/** Inner markup for an `a.wcpr-logo`: the mail.wcpr.pro wordmark, white on the dark calendar header, black on light pages. */
+export const wcprLogo = (variant: 'white' | 'black') => `<img src="/brand/logo/wcpr-wordmark-${variant}.svg" width="1136" height="235" alt="West Coast Precision Roofing">`
 export const wcprIcon = (name: string, extra = '') => `<svg class="wcpr-icon${extra ? ` ${extra}` : ''}" aria-hidden="true"><use href="/brand/icons.svg#i-${name}"/></svg>`
 
 const manifest = JSON.stringify({
