@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#16130f" />
+    <meta name="robots" content="noindex" />
+    <title>Dispatch | WCPR</title>
+  </head>
+  <body>
+    <a class="skip" href="#board">Skip to schedule</a>
+    <header class="head">
+      <a class="wcpr-logo" href="/" aria-label="West Coast Precision Roofing dispatch"></a>
+      <nav class="nav" aria-label="Dispatch">
+        <button type="button" data-view="schedule" aria-current="page"><svg class="wcpr-icon" aria-hidden="true"><use href="/brand/icons.svg#i-calendar"/></svg><span>Schedule</span></button>
+        <button type="button" data-view="requests"><svg class="wcpr-icon" aria-hidden="true"><use href="/brand/icons.svg#i-inbox"/></svg><span>Requests</span><b class="badge" id="badge" hidden></b></button>
+        <button type="button" data-view="activity"><svg class="wcpr-icon" aria-hidden="true"><use href="/brand/icons.svg#i-clock"/></svg><span>Activity</span></button>
+        <button type="button" data-view="systems"><svg class="wcpr-icon" aria-hidden="true"><use href="/brand/icons.svg#i-settings"/></svg><span>Systems</span></button>
+      </nav>
+      <span class="head-links">
+        <a id="admin-link" href="/admin" hidden>Admin</a>
+        <a id="hub-link" href="/">Hub</a>
+      </span>
+      <button type="button" class="primary" id="new-job"><svg class="wcpr-icon" aria-hidden="true"><use href="/brand/icons.svg#i-plus"/></svg><span>New job</span></button>
+    </header>
+
+    <main>
+      <p class="notice" id="notice" role="status" hidden></p>
+      <div class="title-row">
+        <div>
+          <h1>Team schedule</h1>
+          <p class="muted" id="stats" aria-live="polite">Loading…</p>
+        </div>
+        <div class="filters">
+          <label class="search"><span class="sr">Search jobs or cities</span><svg class="wcpr-icon" aria-hidden="true"><use href="/brand/icons.svg#i-search"/></svg><input id="find" type="search" placeholder="Search jobs or cities" autocomplete="off" /></label>
+          <label><span class="sr">Service</span><select id="service"></select></label>
+          <label><span class="sr">Crew</span><select id="crew"></select></label>
+          <label id="department-filter" hidden><span class="sr">Department</span><select id="department"></select></label>
+        </div>
+      </div>
+
+      <div class="layout">
+        <section class="card board-card" aria-label="Schedule">
+          <div class="tools">
+            <div class="step">
+              <button type="button" id="today">Today</button>
+              <button type="button" id="previous" aria-label="Previous"><svg class="wcpr-icon" aria-hidden="true"><use href="/brand/icons.svg#i-arrow-left"/></svg></button>
+              <button type="button" id="next" aria-label="Next"><svg class="wcpr-icon" aria-hidden="true"><use href="/brand/icons.svg#i-arrow-right"/></svg></button>
+            </div>
+            <h2 id="period"></h2>
+            <div class="modes" id="modes" role="group" aria-label="View">
+              <button type="button" data-mode="Day">Day</button><button type="button" data-mode="Week">Week</button><button type="button" data-mode="Month">Month</button>
+            </div>
+          </div>
+          <div id="board" class="grid" tabindex="-1"></div>
+          <footer class="legend" id="legend"></footer>
+        </section>
+        <aside id="side" aria-label="Dispatch tools"></aside>
+      </div>
+    </main>
+
+    <dialog id="modal" aria-labelledby="modal-title">
+      <div class="modal-head"><h2 id="modal-title"></h2><button type="button" id="modal-close" aria-label="Close"><svg class="wcpr-icon" aria-hidden="true"><use href="/brand/icons.svg#i-close"/></svg></button></div>
+      <p id="modal-error" class="error" role="alert"></p>
+      <div id="modal-body"></div>
+    </dialog>
+    <div class="toast" id="toast" role="status" hidden></div>
+    <script type="module" src="/src/dispatch/main.ts"></script>
+  </body>
+</html>

@@ -1,0 +1,104 @@
+import { ApiError, api, closePanel, openPanel, panelError, toast, type Department } from './client'
+import { CLOSEOUT, SERVICES, STATUSES, clock, shortDate, type Job, type Opening, type Status } from './rules'
+import { esc, icon } from './view'
+
+export type DialogContext = { departments: Department[]; crews: string[]; canEdit(department: string): boolean; canLead(department: string): boolean; onSaved(job: Job | null, openJob?: string): void }
+export type Prefill = Partial<Pick<Job, 'title' | 'location' | 'service' | 'urgent' | 'notes' | 'date' | 'time' | 'assignee'>> & { hint?: string }
+
+const NEXT: Partial<Record<Status, { to: Status; label: string }>> = {
+  Scheduled: { to: 'Confirmed', label: 'Confirm with customer' }, Confirmed: { to: 'En route', label: 'Start driving' }, 'En route': { to: 'On site', label: 'Check in on site' }, 'On site': { to: 'Complete', label: 'Mark complete' },
+}
+const options = (values: Array<[string, string]>, selected: string) => values.map(([value, label]) => `<option value="${esc(value)}"${value === selected ? ' selected' : ''}>${esc(label)}</option>`).join('')
+const same = (values: readonly string[]): Array<[string, string]> => values.map((value) => [value, value])
+const toTime = (minutes: number) => `${String(Math.floor(minutes / 60)).padStart(2, '0')}:${String(minutes % 60).padStart(2, '0')}`
+const fromTime = (value: string) => (/^\d\d:\d\d$/u.test(value) ? Number(value.slice(0, 2)) * 60 + Number(value.slice(3)) : null)
+/** First US phone number in the job's text, as digits. */
+export function phoneIn(text: string) { const match = text.match(/(?:\+?1[ .-]?)?\(?([2-9]\d{2})\)?[ .-]?(\d{3})[ .-]?(\d{4})(?!\d)/u); return match ? `+1${match[1]}${match[2]}${match[3]}` : '' }
+
+export function updateText(job: { service: string; location: string; status: string; date: string; time: number | null }) {
+  const where = job.location || 'your property'; const when = job.date ? ` (${shortDate(job.date)}${job.time === null ? '' : `, ${clock(job.time)}`} PT)` : ''
+  const state = job.status === 'Canceled' ? 'canceled' : job.date ? `${job.status.toLowerCase()}${when}` : 'waiting for a date'
+  return `WCPR: ${job.service} at ${where} is ${state}. Please reply with any questions.`
+}
+
+export function jobDialog(ctx: DialogContext, job: Job | null, prefill: Prefill = {}) {
+  const writable = ctx.departments.filter((d) => ctx.canEdit(d.key)); const department = job?.departmentKey ?? (writable.find((d) => d.key === 'operations') ?? writable[0])?.key ?? ''
+  const edit = job ? ctx.canEdit(job.departmentKey) : true; const lead = job ? ctx.canLead(job.departmentKey) : false
+  const value = { title: '', location: '', service: 'Inspection' as Job['service'], urgent: false, notes: '', assignee: '', date: '', time: 540, ...(job ?? {}), ...prefill }
+  const noTime = Boolean(job?.allDay && prefill.time === undefined); const minutes = job && !job.allDay ? job.minutes : job ? '' : 60
+  const status = prefill.date && job?.request ? 'Scheduled' : job?.status ?? 'Scheduled'
+  const next = job && !job.request && edit ? NEXT[job.status] : undefined
+  const chat = job?.notes.match(/https:\/\/chat\.wcpr\.pro\/[\w/-]+/u)?.[0] ?? ''
+  const phone = job ? phoneIn(`${job.notes}\n${job.details}`) : ''; const spoken = job?.allDay ? `All day ${shortDate(job.date)}${job.lastDate > job.date ? ` to ${shortDate(job.lastDate)}` : ''}. To give it a time, fill in start and minutes.` : ''
+  const crews = [...new Set([...ctx.crews, ...(value.assignee ? [value.assignee] : [])])]
+  const root = openPanel(!job ? (prefill.date === '' ? 'New request' : 'New job') : prefill.date ? 'Review proposed slot' : job.request ? 'Request details' : 'Job details', `
+    ${job ? `<div class="quick">${phone ? `<a class="button" href="tel:${phone}">Call</a>` : ''}${job.location ? `<a class="button" target="_blank" rel="noopener" href="https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(job.location)}">${icon('pin')} Directions</a>` : ''}${chat ? `<a class="button" target="_blank" rel="noopener" href="${esc(chat)}">Open chat</a>` : ''}${next ? `<button type="button" class="primary" id="next-step">${next.label}</button>` : ''}</div>` : ''}
+    ${prefill.hint ? `<p class="hint">${esc(prefill.hint)}</p>` : ''}
+    <form id="job-form" novalidate><fieldset${edit ? '' : ' disabled'}>
+      <label>Job or customer<input name="title" maxlength="200" autocomplete="off" value="${esc(value.title)}"></label>
+      <label>City or address<input name="location" maxlength="300" autocomplete="off" value="${esc(value.location)}"></label>
+      <div class="pair"><label>Service<select name="service">${options(same(SERVICES), value.service)}</select></label><label>Assigned to<select name="assignee">${options([['', 'Nobody yet'], ...same(crews)], value.assignee)}</select></label></div>
+      ${job?.serviceGuessed ? '<p class="hint">AccuLynx does not send a service, so this one is read from the notes. Saving settles it.</p>' : ''}
+      <label>Date <span class="muted">(leave blank for a request)</span><input name="date" type="date" value="${value.date}"></label>
+      <div class="pair"><label>Start, Pacific time<input name="time" type="time" value="${noTime ? '' : toTime(value.time)}"></label><label>Minutes<input name="minutes" type="number" inputmode="numeric" min="15" max="720" step="15" value="${minutes}"></label></div>
+      ${spoken ? `<p class="hint">${spoken}</p>` : ''}
+      <button type="button" class="link" id="find-opening">Find this crew's next opening</button>
+      <div class="pair"><label>Status<select name="status">${options(same(STATUSES), status)}</select></label><label>Department<select name="departmentKey">${options((edit ? writable : ctx.departments).map((d) => [d.key, d.name]), department)}</select></label></div>
+      <label class="check"><input type="checkbox" name="urgent"${value.urgent ? ' checked' : ''}> Urgent: water coming in now</label>
+      <label>Field notes<textarea name="notes" rows="4" maxlength="4000">${esc(value.notes)}</textarea></label>
+    </fieldset>
+    ${job?.details ? `<details><summary>From AccuLynx</summary><p class="hint">Changes here stay in dispatch and the CRM. AccuLynx itself is not changed, and if the appointment moves there, it moves here.</p><pre>${esc(job.details)}</pre></details>` : ''}
+    ${job && !job.request ? `<details${job.status === 'On site' || job.status === 'Complete' ? ' open' : ''}><summary>Closeout</summary><div class="closeout">${CLOSEOUT.map((step) => { const done = job.closeout[step.key]; return `<label class="check"><input type="checkbox" data-closeout="${step.key}"${done ? ' checked' : ''}${edit && (!step.lead || lead) ? '' : ' disabled'}><span>${step.label}${done ? `<small>${esc(done.by)}, ${new Date(done.at).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}</small>` : step.lead && !lead ? '<small>Manager only</small>' : ''}</span></label>` }).join('')}
+      <p class="links"><a href="https://photos.wcpr.pro" target="_blank" rel="noopener">Job photos</a><a href="https://workorders.wcpr.pro" target="_blank" rel="noopener">Work orders</a><a href="https://crew.wcpr.pro" target="_blank" rel="noopener">Crew time clock</a></p></div></details>` : ''}
+    <div id="draft-box" class="draft" hidden></div>
+    <div class="actions">${edit ? `<button class="primary" id="save">${job ? 'Save' : 'Add'}</button>` : '<p class="hint">You can look at this department but not change it.</p>'}<button type="button" id="draft">Draft update</button>${job && edit && !job.fromAccuLynx ? '<button type="button" class="danger" id="delete">Delete</button>' : ''}</div></form>`)
+  const form = root.querySelector<HTMLFormElement>('#job-form')!; const field = <T extends HTMLInputElement>(name: string) => form.elements.namedItem(name) as T
+  const started = { date: value.date, time: field('time').value, minutes: field('minutes').value }
+  const on = (selector: string, run: () => unknown) => root.querySelector(selector)?.addEventListener('click', run)
+
+  async function send(method: string, path: string, body: unknown, message: string) {
+    panelError(''); const buttons = [...root.querySelectorAll<HTMLButtonElement>('button')]; buttons.forEach((button) => { button.disabled = true })
+    try { const saved = await api<{ job: Job } | undefined>(`/api/dispatch${path}`, method, body); toast(message); return { job: saved?.job ?? null } }
+    catch (caught) { if (caught instanceof ApiError && caught.duplicate) offerDuplicate(caught); else panelError((caught as Error).message); return null }
+    finally { buttons.forEach((button) => { button.disabled = false }) }
+  }
+  function offerDuplicate(found: ApiError) {
+    panelError(found.message); const box = document.createElement('span'); box.className = 'choice'; box.innerHTML = '<button type="button">Open that one</button><button type="button">Add anyway</button>'; document.getElementById('modal-error')!.insertAdjacentElement('beforeend', box)
+    const [open, anyway] = box.querySelectorAll('button'); open.onclick = () => ctx.onSaved(null, found.duplicate); anyway.onclick = () => void submit(true)
+  }
+  async function submit(allowDuplicate = false) {
+    const date = field('date').value; const time = fromTime(field('time').value); const length = Number(field('minutes').value)
+    const body: Record<string, unknown> = { title: field('title').value.trim(), location: field('location').value, service: field('service').value, assignee: field('assignee').value, status: field('status').value, departmentKey: field('departmentKey').value, urgent: field('urgent').checked, notes: field('notes').value }
+    if (!body.title) return panelError('Add the job or customer name.')
+    const moved = !job || prefill.date !== undefined || date !== started.date || field('time').value !== started.time || field('minutes').value !== started.minutes
+    if (!date) { body.timing = null; if (length) body.minutes = length }
+    else if (moved) {
+      if (time === null) return panelError('Pick a start time.'); if (!Number.isInteger(length) || length < 15 || length > 720) return panelError('Minutes must be between 15 and 720.')
+      body.timing = { date, time, minutes: length }
+    }
+    if (allowDuplicate) body.allowDuplicate = true
+    const result = await send(job ? 'PUT' : 'POST', job ? `/jobs/${encodeURIComponent(job.id)}` : '/jobs', body, job ? 'Saved.' : date ? 'Job added.' : 'Request added.')
+    if (result) { closePanel(); ctx.onSaved(result.job) }
+  }
+  form.onsubmit = (event) => { event.preventDefault(); void submit() }
+  on('#next-step', async () => { const result = await send('PUT', `/jobs/${encodeURIComponent(job!.id)}`, { status: next!.to }, `${job!.title}: ${next!.to}`); if (result?.job) { ctx.onSaved(result.job); jobDialog(ctx, result.job) } })
+  root.querySelectorAll<HTMLInputElement>('[data-closeout]').forEach((box) => { box.onchange = async () => { const result = await send('PUT', `/jobs/${encodeURIComponent(job!.id)}`, { closeout: { [box.dataset.closeout!]: box.checked } }, 'Closeout updated.'); if (result) ctx.onSaved(result.job); else box.checked = !box.checked } })
+  on('#find-opening', async () => {
+    const who = field('assignee').value; if (!who) return panelError('Pick who is going first.')
+    const length = Number(field('minutes').value) || 60; panelError('')
+    try {
+      const { opening } = await api<{ opening: Opening | null }>(`/api/dispatch/opening?assignee=${encodeURIComponent(who)}&minutes=${length}`)
+      if (!opening) return panelError(`${who} has no ${length}-minute opening in the next 14 days.`)
+      field('date').value = opening.date; field('time').value = toTime(opening.time); field('minutes').value = String(length); toast(`${who} is open ${shortDate(opening.date)} at ${clock(opening.time)}.`)
+    } catch (caught) { panelError((caught as Error).message) }
+  })
+  on('#draft', () => {
+    const message = updateText({ service: field('service').value, location: field('location').value, status: field('status').value, date: field('date').value, time: fromTime(field('time').value) }); const box = root.querySelector<HTMLElement>('#draft-box')!
+    box.hidden = false; box.innerHTML = `<b>Customer update</b><p>${esc(message)}</p><small class="muted">Nothing is sent from here. Read it, then send it yourself.</small><span class="choice"><button type="button">Copy</button>${phone ? `<a class="button" href="sms:${phone}?&body=${encodeURIComponent(message)}">Open in Messages</a>` : ''}</span>`
+    box.querySelector('button')!.onclick = () => navigator.clipboard.writeText(message).then(() => toast('Copied.'), () => panelError('Could not copy. Select the text instead.')); box.scrollIntoView({ block: 'nearest' })
+  })
+  on('#delete', async () => {
+    const button = root.querySelector<HTMLButtonElement>('#delete')!; if (button.dataset.sure !== 'yes') { button.dataset.sure = 'yes'; button.textContent = 'Delete for good?'; return }
+    if (await send('DELETE', `/jobs/${encodeURIComponent(job!.id)}`, undefined, 'Deleted.')) { closePanel(); ctx.onSaved(null) }
+  })
+}
