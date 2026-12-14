@@ -4,7 +4,7 @@ import type { Env } from '../tenant'
 import { __resetHubCache } from '../hub'
 import { calendarSchema, createD1 } from '../test/d1'
 import { addChatRequest } from './chat-intake'
-import { cleanDraft } from './intake'
+import { cleanDraft, draftFromMessage } from './intake'
 import { cityOf, guessService, nameKey, nextOpening, streetKey } from './rules'
 
 const seeds = import.meta.glob('../../seeds/*.sql', { query: '?raw', import: 'default', eager: true }) as Record<string, string>
@@ -139,11 +139,17 @@ describe('permissions', () => {
 
 describe('message drafting', () => {
   it('keeps only facts the message contains and never stores anything', async () => {
-    const drafted = makeEnv({ AI: { run: async () => ({ response: { customer: 'Ana Ruiz', address: '12 Pine Ave, Sunland', phone: '818-555-0100', service: 'Repair', urgent: true, window: 'mornings', summary: 'Water by the skylight.' } }) } })
+    const drafted = makeEnv({ AI: { run: async () => ({ choices: [{ message: { content: JSON.stringify({ customer: 'Ana Ruiz', address: '12 Pine Ave, Sunland', phone: '818-555-0100', service: 'Repair', urgent: true, window: 'mornings', summary: 'Water by the skylight.' }) } }] }) } })
     const { body } = await api('office', 'POST', '/draft', { message: 'Ana Ruiz, 12 Pine Ave Sunland, (818) 555-0100. Leak by skylight, mornings ok' }, drafted)
     expect(body.draft).toMatchObject({ title: 'Ana Ruiz', service: 'Repair', urgent: true, missing: [] }); expect(body.draft.notes).toContain('818-555-0100')
     expect(Number(Object.values(drafted.CALENDAR_DB.raw.prepare('SELECT COUNT(*) FROM dispatch_jobs').get() as object)[0])).toBe(0)
     expect(cleanDraft({ phone: '999-999-9999', service: 'DROP TABLE', urgent: 'yes' }, 'hello')).toEqual({ title: '', location: '', service: 'Inspection', urgent: false, notes: '', missing: ['customer name', 'address', 'phone number'] })
+    expect(cleanDraft({ customer: 'N/A', address: ', ', phone: ', ' }, 'hello')).toMatchObject({ title: '', location: '', missing: ['customer name', 'address', 'phone number'] })
+  })
+  it('reads the model answer, and says so when there is none', async () => {
+    const ai = (content: unknown) => ({ ...env, AI: { run: async () => ({ choices: [{ message: { content } }] }) } }) as unknown as TestEnv
+    expect(await draftFromMessage(ai('{"customer":"Ana Ruiz","address":"1 Main St","phone":"818-555-0101","service":"Repair","urgent":true,"window":"","summary":"Drip"}'), 'Ana Ruiz 818-555-0101')).toMatchObject({ title: 'Ana Ruiz', urgent: true, missing: [] })
+    await expect(draftFromMessage(ai(null), 'hi')).rejects.toThrow('did not answer')
   })
 })
 
