@@ -9,7 +9,7 @@ class Statement {
   async first<T>() { return (this.db.prepare(this.sql).get(...this.params) ?? null) as T | null }
   async all<T>() { return { results: this.db.prepare(this.sql).all(...this.params) as T[] } }
   async run() { const result = this.db.prepare(this.sql).run(...this.params); return { meta: { changes: Number(result.changes) } } }
-  runSync() { this.db.prepare(this.sql).run(...this.params) }
+  runSync() { const result = this.db.prepare(this.sql).run(...this.params); return { meta: { changes: Number(result.changes) } } }
 }
 
 export function createD1(...scripts: string[]) {
@@ -19,7 +19,7 @@ export function createD1(...scripts: string[]) {
   return {
     raw: db,
     prepare: (sql: string) => new Statement(db, sql),
-    async batch(statements: Statement[]) { db.exec('BEGIN'); try { for (const statement of statements) statement.runSync(); db.exec('COMMIT') } catch (caught) { db.exec('ROLLBACK'); throw caught } return [] },
+    async batch(statements: Statement[]) { db.exec('BEGIN'); try { const results = statements.map((statement) => statement.runSync()); db.exec('COMMIT'); return results } catch (caught) { db.exec('ROLLBACK'); throw caught } },
   } as unknown as D1Database & { raw: DatabaseSync }
 }
 

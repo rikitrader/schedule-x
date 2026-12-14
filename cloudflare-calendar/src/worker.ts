@@ -1,4 +1,6 @@
 /// <reference types="@cloudflare/workers-types" />
+import { WorkerEntrypoint } from 'cloudflare:workers'
+import { addChatRequest, type ChatRequest } from './dispatch/chat-intake'
 import { adminPasswordLogin, adminPasswordLogout, adminPasswordSession } from './admin-password'
 import { bearerToken, principalFromHub, resolvePrincipal, type Principal } from './auth'
 import { brandAsset, WCPR_RED, wcprHead, wcprIcon, wcprLogo } from './brand'
@@ -153,6 +155,16 @@ function wcprHtml(rewriter: HTMLRewriter, lang: Locale) {
     .on('.dialog-close', { element(element) { element.setInnerContent(wcprIcon('close'), { html: true }) } })
 }
 
+// The dispatch board has its own page (dispatch.html), already written for WCPR; it only needs the kit, the timezone and the logo.
+function dispatchHtml(response: Response, env: Env) {
+  return new HTMLRewriter()
+    .on('html', { element(element) { element.setAttribute('data-brand-kit', 'wcpr'); element.setAttribute('data-theme', 'light') } })
+    .on('meta[name="viewport"]', { element(element) { element.after(wcprHead, { html: true }) } })
+    .on('body', { element(element) { element.setAttribute('data-timezone', timezone(env)) } })
+    .on('.wcpr-logo', { element(element) { element.setInnerContent(wcprLogo('white'), { html: true }) } })
+    .transform(response)
+}
+
 async function handleApi(request: Request, env: Env, ctx: ExecutionContext) {
   const url = new URL(request.url)
   if (url.pathname.startsWith('/api/internal/')) return handleInternalApi(request, env)
@@ -175,13 +187,15 @@ const HSTS = 'max-age=63072000; includeSubDomains; preload'
 function securedAsset(response: Response) { const headers = new Headers(response.headers); headers.set('x-content-type-options', 'nosniff'); headers.set('referrer-policy', 'strict-origin-when-cross-origin'); headers.set('permissions-policy', 'camera=(), microphone=(), geolocation=()'); headers.set('content-security-policy', "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"); return new Response(response.body, { status: response.status, statusText: response.statusText, headers }) }
 // HTML is per-user (gated, tenant-rewritten) and must never be reused from a cache; Vite's hashed /assets/* files never change.
 async function serveAsset(request: Request, env: Env) {
-  const assetResponse = await env.ASSETS.fetch(request); const html = (assetResponse.headers.get('content-type') || '').includes('text/html')
-  const response = securedAsset(html && (!isDefaultTenant(env) || hubConfigured(env)) ? tenantHtml(assetResponse, env) : assetResponse)
+  // Every tenant's build carries both pages; the tenant decides which one answers, and the other is never reachable by name.
+  const url = new URL(request.url); const board = wcprKit(env) && employeeMode(env); if (url.pathname === '/' || /^\/(?:index|dispatch)(?:\.html)?$/u.test(url.pathname)) url.pathname = board ? '/dispatch' : '/'
+  const assetResponse = await env.ASSETS.fetch(new Request(url, request)); const html = (assetResponse.headers.get('content-type') || '').includes('text/html')
+  const response = securedAsset(html && board ? dispatchHtml(assetResponse, env) : html && (!isDefaultTenant(env) || hubConfigured(env)) ? tenantHtml(assetResponse, env) : assetResponse)
   if (html) { response.headers.set('cache-control', 'no-store'); response.headers.delete('etag') }
   else if (new URL(request.url).pathname.startsWith('/assets/') && response.ok) response.headers.set('cache-control', 'public, max-age=31536000, immutable')
   return response
 }
-const AGENT_PATHS = /^\/api\/(?:departments|events(?:\/[A-Za-z0-9][A-Za-z0-9_.:@-]{0,191})?)$/u
+const AGENT_PATHS = /^\/api\/(?:departments|dispatch\/jobs|events(?:\/[A-Za-z0-9][A-Za-z0-9_.:@-]{0,191})?)$/u
 
 // The hub gate. When the hub is required, nothing but health and the signed CRM sync API answers without a
 // valid hub session (department agents may use their bearer token on the events API only).
@@ -217,6 +231,9 @@ async function route(request: Request, env: Env, ctx: ExecutionContext): Promise
   if (url.pathname.startsWith('/api/')) return handleApi(request, env, ctx)
   return serveAsset(request, env)
 }
+
+/** Service-binding surface for the WCPR Chat assistant (wcpr-alesia). Not reachable from the internet. */
+export class DispatchRpc extends WorkerEntrypoint<Env> { addRequest(input: ChatRequest) { return addChatRequest(this.env, input) } }
 
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {

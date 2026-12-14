@@ -24,6 +24,9 @@ export interface Env {
   HUB?: HubBinding
   HUB_PROJECT?: string
   HUB_LOGIN_URL?: string
+  // WCPR dispatch board only: the crew app's roster (CrewRpc) and the model that drafts requests from a pasted message.
+  CREW?: { catalog(): Promise<{ crews: Array<{ id: string; name: string }> }> }
+  AI?: Ai
   // MiPolitico only: "true" retires the shared admin password and requires the hub for every page.
   HUB_REQUIRED?: string
   // "wcpr" serves the vendored West Coast Precision Roofing kit (public/brand/) on this tenant only.

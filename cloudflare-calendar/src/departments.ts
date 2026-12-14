@@ -1,6 +1,7 @@
 /// <reference types="@cloudflare/workers-types" />
 import { resolvePrincipal, roleAtLeast, validEmail, type Principal, type Role } from './auth'
 import { t, type MessageKey } from './i18n'
+import { handleDispatchApi } from './dispatch/api'
 import { hubHome } from './hub'
 import { wcprHead, wcprLogo } from './brand'
 import { brandName, employeeWorkspace, locale, wcprKit, type Env } from './tenant'
@@ -23,7 +24,7 @@ export const validDepartmentKey = (value: unknown): value is string => typeof va
 const message = (env: Env, key: MessageKey) => t(locale(env), key)
 const deny = (env: Env, key: MessageKey, status: number) => error(message(env, key), status)
 
-async function audit(env: Env, actor: Principal, action: string, departmentKey: string | null, target: string | null, detail: Record<string, unknown> = {}) {
+export async function audit(env: Env, actor: Principal, action: string, departmentKey: string | null, target: string | null, detail: Record<string, unknown> = {}) {
   await env.CALENDAR_DB.prepare('INSERT INTO calendar_audit_log (id, actor, action, department_key, target, detail_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)').bind(crypto.randomUUID(), `${actor.kind}:${actor.email}`, action, departmentKey, target, JSON.stringify(detail), new Date().toISOString()).run()
 }
 
@@ -47,7 +48,7 @@ async function listDepartmentEvents(request: Request, env: Env, principal: Princ
   return json({ workspaceId, events: rows.results.map((row) => deps.eventFromRow(row as Record<string, unknown>)) })
 }
 
-function requestedDepartment(env: Env, body: unknown) { const key = body && typeof body === 'object' ? (body as Record<string, unknown>).departmentKey : undefined; if (!validDepartmentKey(key)) throw new ClientError(message(env, 'invalidDepartment')); return key }
+export function requestedDepartment(env: Env, body: unknown) { const key = body && typeof body === 'object' ? (body as Record<string, unknown>).departmentKey : undefined; if (!validDepartmentKey(key)) throw new ClientError(message(env, 'invalidDepartment')); return key }
 
 async function createDepartmentEvent(request: Request, env: Env, ctx: ExecutionContext, principal: Principal, deps: EventDeps) {
   const body = await deps.readJson(request); const input = deps.validateEvent(body); const departmentKey = requestedDepartment(env, body)
@@ -88,6 +89,7 @@ export async function handleEmployeeApi(request: Request, env: Env, ctx: Executi
   if (url.pathname === '/api/departments' && request.method === 'GET') return json({ departments: await visibleDepartments(env, principal) })
   if (url.pathname === '/api/events' && request.method === 'GET') return listDepartmentEvents(request, env, principal, deps)
   if (url.pathname === '/api/events' && request.method === 'POST') return createDepartmentEvent(request, env, ctx, principal, deps)
+  if (wcprKit(env) && url.pathname.startsWith('/api/dispatch/')) return handleDispatchApi(request, env, ctx, deps, principal)
   const match = url.pathname.match(/^\/api\/events\/([A-Za-z0-9][A-Za-z0-9_.:@-]{0,191})$/u)
   if (match && request.method === 'PUT') return updateDepartmentEvent(request, env, ctx, principal, match[1], deps)
   if (match && request.method === 'DELETE') return deleteDepartmentEvent(env, ctx, principal, match[1], deps)
