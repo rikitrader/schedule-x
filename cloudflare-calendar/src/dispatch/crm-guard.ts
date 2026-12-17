@@ -1,0 +1,87 @@
+/// <reference types="@cloudflare/workers-types" />
+// CRM → board writes (the signed internal PUT/DELETE) on the WCPR dispatch board. The CRM only learns about board
+// changes through the outbox, so a CRM write is applied only when the CRM has seen the board's latest copy: its
+// revision is not older, and no board change for that event is still waiting in the outbox. Otherwise the board copy
+// is kept and a conflict row goes to the audit log. A CRM move into a crew's taken slot is refused like any other.
+import { Temporal } from 'temporal-polyfill'
+import { toZoned } from '../event-time'
+import { timezone, type Env } from '../tenant'
+import * as store from './store'
+
+type Input = { title: string; start: string; end: string; isAllDay?: boolean; calendarId?: string; description?: string; location?: string }
+type EventRow = { id: string; title: string; start_at: string; end_at: string; is_all_day: number; calendar_id: string; description: string; location: string; revision: number; department_key: string }
+export type CrmResult = { status: number; body: Record<string, unknown> | null }
+
+const ACTOR = 'crm:sync'
+const snapshot = (e: { title: string; start: string; end: string; location?: string; description?: string }) => ({ title: e.title, start: e.start, end: e.end, location: e.location ?? '', description: (e.description ?? '').slice(0, 500) })
+const fromRow = (row: EventRow) => ({ title: row.title, start: row.start_at, end: row.end_at, location: row.location, description: row.description })
+const unsent = (workspaceId: string, id: string): store.Condition => ({ sql: "NOT EXISTS (SELECT 1 FROM calendar_webhook_outbox WHERE workspace_id=? AND event_id=? AND status<>'delivered')", values: [workspaceId, id] })
+
+function auditRow(env: Env, id: string, action: string, row: { department_key: string }, target: string, detail: unknown, now: string) {
+  return env.CALENDAR_DB.prepare('INSERT OR IGNORE INTO calendar_audit_log (id, actor, action, department_key, target, detail_json, created_at) VALUES (?,?,?,?,?,?,?)').bind(id, ACTOR, action, row.department_key, target, JSON.stringify(detail), now)
+}
+function changes(before: ReturnType<typeof snapshot>, after: ReturnType<typeof snapshot>) {
+  const out: string[] = []
+  if (before.start !== after.start || before.end !== after.end) out.push(`Moved by the CRM: ${before.start} → ${after.start}`)
+  if (before.title !== after.title) out.push(`Renamed by the CRM from ${before.title}`)
+  if (before.location !== after.location) out.push('Address changed by the CRM')
+  if (before.description !== after.description) out.push('Notes changed by the CRM')
+  return out
+}
+const conflictId = (id: string, theirs: number | string, ours: number) => `crm-conflict:${id}:${theirs}:${ours}`
+
+async function pendingFor(env: Env, workspaceId: string, id: string) {
+  return Boolean(await env.CALENDAR_DB.prepare("SELECT 1 FROM calendar_webhook_outbox WHERE workspace_id=? AND event_id=? AND status<>'delivered' LIMIT 1").bind(workspaceId, id).first())
+}
+function span(input: Input, tz: string) {
+  if (input.isAllDay) { const at = (date: string) => Temporal.PlainDate.from(date).toZonedDateTime({ timeZone: tz }).epochMilliseconds / 1000; return { startTs: at(input.start), endTs: at(input.end) } }
+  return { startTs: toZoned(input.start, tz).epochMilliseconds / 1000, endTs: toZoned(input.end, tz).epochMilliseconds / 1000 }
+}
+
+export async function crmPut(env: Env, workspaceId: string, id: string, input: Input, revision: number, now: string): Promise<CrmResult> {
+  const current = await env.CALENDAR_DB.prepare('SELECT * FROM calendar_events WHERE workspace_id=? AND id=?').bind(workspaceId, id).first<EventRow>()
+  const after = snapshot(input)
+  if (!current) {
+    await env.CALENDAR_DB.batch([
+      env.CALENDAR_DB.prepare(`INSERT OR IGNORE INTO calendar_events (workspace_id,id,title,start_at,end_at,is_all_day,calendar_id,description,location,source,revision,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,'crm',?,?,?)`).bind(workspaceId, id, input.title, input.start, input.end, input.isAllDay ? 1 : 0, input.calendarId ?? 'public', input.description ?? '', input.location ?? '', revision, now, now),
+      auditRow(env, crypto.randomUUID(), 'event.created', { department_key: 'general' }, id, { title: input.title, changes: ['Added by the CRM'], after }, now),
+    ])
+    return { status: 200, body: null }
+  }
+  const before = snapshot(fromRow(current))
+  // The board changed after the CRM last heard from it: keep the board copy, log the CRM's version.
+  if (revision < current.revision || await pendingFor(env, workspaceId, id)) {
+    await auditRow(env, conflictId(id, revision, current.revision), 'event.sync_conflict', current, id, { title: current.title, changes: ['The CRM sent an older copy of this job; the board copy was kept.'], crmRevision: revision, boardRevision: current.revision, before, after }, now).run()
+    return { status: 200, body: { conflict: true } }
+  }
+  const scheduled = await store.findScheduled(env, id); const tz = timezone(env)
+  const moved = input.start !== current.start_at || input.end !== current.end_at || (input.isAllDay ? 1 : 0) !== current.is_all_day
+  const slot = moved && scheduled && scheduled.status !== 'Canceled' && scheduled.assignee ? span(input, tz) : null
+  const free = store.slotFree(env, id, scheduled?.assignee ?? '', slot); const quiet = unsent(workspaceId, id)
+  const result = await env.CALENDAR_DB.prepare(`UPDATE calendar_events SET title=?,start_at=?,end_at=?,is_all_day=?,calendar_id=?,description=?,location=?,source='crm',revision=?,updated_at=? WHERE workspace_id=? AND id=? AND revision=? AND ${quiet.sql} AND ${free.sql}`)
+    .bind(input.title, input.start, input.end, input.isAllDay ? 1 : 0, input.calendarId ?? 'public', input.description ?? '', input.location ?? '', Math.max(revision, current.revision), now, workspaceId, id, current.revision, ...quiet.values, ...free.values).run()
+  if (Number(result.meta.changes) !== 1) {
+    const clash = slot ? await store.clashMessage(env, id, scheduled!.assignee, slot, () => true) : null
+    await auditRow(env, crypto.randomUUID(), 'event.sync_conflict', current, id, { title: current.title, changes: [clash ? `The CRM tried to move this job into a taken slot; the board copy was kept. ${clash}` : 'The board changed while the CRM wrote; the board copy was kept.'], before, after }, now).run()
+    return { status: 409, body: { error: clash ?? 'board_changed' } }
+  }
+  const lines = changes(before, after)
+  if (lines.length) await auditRow(env, crypto.randomUUID(), 'event.updated', current, id, { title: input.title, changes: lines, before, after }, now).run()
+  return { status: 200, body: null }
+}
+
+/** `revision` (query string, optional) is the CRM's copy; without it, the outbox decides whether the CRM is current. */
+export async function crmDelete(env: Env, workspaceId: string, id: string, revision: string | null, now: string): Promise<CrmResult> {
+  const current = await env.CALENDAR_DB.prepare('SELECT * FROM calendar_events WHERE workspace_id=? AND id=?').bind(workspaceId, id).first<EventRow>()
+  if (!current) return { status: 204, body: null }
+  const before = snapshot(fromRow(current)); const theirs = revision !== null && /^\d{1,9}$/u.test(revision) ? Number(revision) : null
+  const quiet = unsent(workspaceId, id)
+  const deleted = (theirs !== null && theirs < current.revision) ? null
+    : await env.CALENDAR_DB.prepare(`DELETE FROM calendar_events WHERE workspace_id=? AND id=? AND revision=? AND ${quiet.sql}`).bind(workspaceId, id, current.revision, ...quiet.values).run()
+  if (!deleted || Number(deleted.meta.changes) !== 1) {
+    await auditRow(env, conflictId(id, theirs ?? 'delete', current.revision), 'event.sync_conflict', current, id, { title: current.title, changes: ['The CRM deleted this job without the board\'s latest change; the board copy was kept.'], before }, now).run()
+    return { status: 409, body: { error: 'board_newer' } }
+  }
+  await auditRow(env, crypto.randomUUID(), 'event.deleted', current, id, { title: current.title, changes: ['Deleted by the CRM'], before }, now).run()
+  return { status: 204, body: null }
+}

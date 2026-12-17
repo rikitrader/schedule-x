@@ -2,9 +2,10 @@
 import { resolvePrincipal, roleAtLeast, validEmail, type Principal, type Role } from './auth'
 import { t, type MessageKey } from './i18n'
 import { handleDispatchApi } from './dispatch/api'
+import { redactMoney } from './dispatch/rules'
 import { hubHome } from './hub'
 import { wcprHead, wcprLogo } from './brand'
-import { brandName, employeeWorkspace, locale, wcprKit, type Env } from './tenant'
+import { brandName, employeeMode, employeeWorkspace, locale, wcprKit, type Env } from './tenant'
 import { ClientError, error, escapeHtml, json, requireSameOrigin } from './util'
 
 // Department calendars "like email inboxes": every event belongs to one department, and users only see
@@ -45,8 +46,14 @@ async function listDepartmentEvents(request: Request, env: Env, principal: Princ
   let statement = `SELECT * FROM calendar_events WHERE workspace_id = ? AND department_key IN (${departments.map(() => '?').join(',')})`; const values = [workspaceId, ...departments]
   if (from && to) { statement += ' AND end_at >= ? AND start_at <= ?'; values.push(from, to) }
   const rows = await env.CALENDAR_DB.prepare(`${statement} ORDER BY start_at ASC LIMIT 5000`).bind(...values).all()
-  return json({ workspaceId, events: rows.results.map((row) => deps.eventFromRow(row as Record<string, unknown>)) })
+  // On the dispatch board, Limited (viewer) staff never see amounts.
+  const hide = (row: Record<string, unknown>) => dispatchBoard(env) && principal.roles.get(String(row.department_key)) === 'viewer'
+  return json({ workspaceId, events: rows.results.map((row) => { const event = deps.eventFromRow(row as Record<string, unknown>); return hide(row as Record<string, unknown>) ? { ...event, title: redactMoney(String(event.title ?? '')), description: redactMoney(String(event.description ?? '')), location: redactMoney(String(event.location ?? '')) } : event }) })
 }
+
+/** WCPR's dispatch board: jobs are written only through /api/dispatch (clash, working-day and material checks, audit). */
+export const dispatchBoard = (env: Env) => wcprKit(env) && employeeMode(env)
+export const EVENT_WRITE_PATH = /^\/api\/events(?:\/[^/]*)?$/u
 
 export function requestedDepartment(env: Env, body: unknown) { const key = body && typeof body === 'object' ? (body as Record<string, unknown>).departmentKey : undefined; if (!validDepartmentKey(key)) throw new ClientError(message(env, 'invalidDepartment')); return key }
 
@@ -86,6 +93,7 @@ export async function handleEmployeeApi(request: Request, env: Env, ctx: Executi
   if (url.pathname === '/api/auth/session' && request.method === 'GET') return json(await sessionBody(env, principal))
   // Browser sessions must come from this origin; agents authenticate with a bearer token and have no origin.
   if (request.method !== 'GET' && principal.kind === 'user' && !requireSameOrigin(request)) return deny(env, 'badOrigin', 403)
+  if (dispatchBoard(env) && EVENT_WRITE_PATH.test(url.pathname) && request.method !== 'GET') return json({ error: 'Jobs are added and changed in the dispatch board (Add job, or open the job and Save). This API only reads here.' }, 405, { allow: 'GET' })
   if (url.pathname === '/api/departments' && request.method === 'GET') return json({ departments: await visibleDepartments(env, principal) })
   if (url.pathname === '/api/events' && request.method === 'GET') return listDepartmentEvents(request, env, principal, deps)
   if (url.pathname === '/api/events' && request.method === 'POST') return createDepartmentEvent(request, env, ctx, principal, deps)

@@ -27,7 +27,11 @@ export type Appointment = { id: string; title?: string | null; start: string; en
 export type SyncedEvent = { title: string; start: string; end: string; isAllDay: boolean; calendarId: 'team'; description: string; location: string; departmentKey: string }
 export type OutboxFn = (env: Env, workspaceId: string, eventId: string, eventType: string, payload: unknown, now: string) => D1PreparedStatement
 type Window = { from: Temporal.PlainDate; to: Temporal.PlainDate }
-type MappingRow = { appointment_id: string; event_id: string; start_date: string; fingerprint: string; revision: number | null }
+/** A mapping row joined to its event as the board has it now (event fields are null when the event is gone). */
+type MappingRow = { appointment_id: string; event_id: string; start_date: string; fingerprint: string; revision: number | null; synced_at?: string; updated_at?: string | null; title?: string | null; start_at?: string | null; end_at?: string | null; location?: string | null; department_key?: string | null }
+/** A person (dispatcher, CRM) changed the event after the sync last wrote it: the sync must not overwrite it. */
+export const editedSinceSync = (row: MappingRow) => row.revision !== null && Boolean(row.updated_at && row.synced_at && row.updated_at > row.synced_at)
+const boardCopy = (row: MappingRow) => ({ title: row.title ?? '', start: row.start_at ?? '', end: row.end_at ?? '', location: row.location ?? '' })
 
 export const syncEnabled = (env: Env) => Boolean(env.ACCULYNX_API_KEY) && env.ACCULYNX_SYNC === 'true' && Object.keys(departmentMap(env)).length > 0
 
@@ -99,15 +103,20 @@ const inWindows = (date: string, windows: Window[]) => windows.some((w) => date 
 export async function planChanges(appointments: Map<string, Appointment>, mapping: MappingRow[], windows: Window[], tz: string, departments: Record<string, string>) {
   const byAppointment = new Map(mapping.map((row) => [row.appointment_id, row]))
   const creates: Array<{ appointmentId: string; event: SyncedEvent; fingerprint: string; eventId?: string }> = []
-  const updates: Array<{ appointmentId: string; event: SyncedEvent; fingerprint: string; eventId: string; revision: number }> = []
+  const updates: Array<{ appointmentId: string; event: SyncedEvent; fingerprint: string; eventId: string; revision: number; row: MappingRow }> = []
+  const conflicts: Array<{ kind: 'update' | 'delete'; appointmentId: string; eventId: string; event?: SyncedEvent; fingerprint?: string; row: MappingRow }> = []
   for (const a of appointments.values()) {
     const event = toEvent(a, tz, departments); const fingerprint = await sha256(JSON.stringify(event)); const row = byAppointment.get(a.id)
     if (!row) creates.push({ appointmentId: a.id, event, fingerprint })
     else if (row.revision === null) creates.push({ appointmentId: a.id, event, fingerprint, eventId: row.event_id }) // event was deleted in the calendar; AccuLynx still has it
-    else if (row.fingerprint !== fingerprint) updates.push({ appointmentId: a.id, event, fingerprint, eventId: row.event_id, revision: row.revision })
+    else if (row.fingerprint !== fingerprint) {
+      if (editedSinceSync(row)) conflicts.push({ kind: 'update', appointmentId: a.id, eventId: row.event_id, event, fingerprint, row })
+      else updates.push({ appointmentId: a.id, event, fingerprint, eventId: row.event_id, revision: row.revision, row })
+    }
   }
-  const deletes = mapping.filter((row) => !appointments.has(row.appointment_id) && inWindows(row.start_date, windows))
-  return { creates, updates, deletes }
+  const gone = mapping.filter((row) => !appointments.has(row.appointment_id) && inWindows(row.start_date, windows))
+  for (const row of gone) if (editedSinceSync(row)) conflicts.push({ kind: 'delete', appointmentId: row.appointment_id, eventId: row.event_id, row })
+  return { creates, updates, deletes: gone.filter((row) => !editedSinceSync(row)), conflicts }
 }
 
 export async function runAccuLynxSync(env: Env, outbox: OutboxFn, nowDate = new Date()) {
@@ -125,34 +134,58 @@ export async function runAccuLynxSync(env: Env, outbox: OutboxFn, nowDate = new 
   }
   try {
     const appointments = await fetchAppointments(env, windows)
-    const mapping = (await env.CALENDAR_DB.prepare('SELECT m.appointment_id, m.event_id, m.start_date, m.fingerprint, e.revision FROM acculynx_appointments m LEFT JOIN calendar_events e ON e.workspace_id=? AND e.id=m.event_id').bind(workspaceId).all<MappingRow>()).results
+    const mapping = (await env.CALENDAR_DB.prepare('SELECT m.appointment_id, m.event_id, m.start_date, m.fingerprint, m.synced_at, e.revision, e.updated_at, e.title, e.start_at, e.end_at, e.location, e.department_key FROM acculynx_appointments m LEFT JOIN calendar_events e ON e.workspace_id=? AND e.id=m.event_id').bind(workspaceId).all<MappingRow>()).results
     const plan = await planChanges(appointments, mapping, windows, tz, departmentMap(env))
     // Safety: an AccuLynx outage that returns empty pages must not wipe the calendar.
     const candidates = mapping.filter((row) => inWindows(row.start_date, windows)).length
-    const deletesBlocked = plan.deletes.length > 20 && plan.deletes.length > candidates / 2
+    const removals = plan.deletes.length + plan.conflicts.filter((c) => c.kind === 'delete').length
+    const deletesBlocked = removals > 20 && removals > candidates / 2
     const statements: D1PreparedStatement[] = []
+    // Every sync change is audited with the board copy before and AccuLynx's after; writes after the first run only if it ran.
+    const audit = (action: string, department: string, target: string, detail: unknown, when?: { sql: string; values: unknown[] }) => env.CALENDAR_DB.prepare(`INSERT INTO calendar_audit_log (id, actor, action, department_key, target, detail_json, created_at) SELECT ?,?,?,?,?,?,? WHERE ${when?.sql ?? '1=1'}`)
+      .bind(crypto.randomUUID(), 'sync:acculynx', action, department, target, JSON.stringify(detail), now, ...(when?.values ?? []))
+    const written = (id: string, revision: number) => ({ sql: 'EXISTS (SELECT 1 FROM calendar_events WHERE workspace_id=? AND id=? AND revision=? AND updated_at=?)', values: [workspaceId, id, revision, now] })
+    const after = (e: SyncedEvent) => ({ title: e.title, start: e.start, end: e.end, location: e.location })
     const mapStatement = (appointmentId: string, eventId: string, start: string, fingerprint: string) => env.CALENDAR_DB.prepare('INSERT INTO acculynx_appointments (appointment_id,event_id,start_date,fingerprint,synced_at) VALUES (?,?,?,?,?) ON CONFLICT(appointment_id) DO UPDATE SET event_id=excluded.event_id,start_date=excluded.start_date,fingerprint=excluded.fingerprint,synced_at=excluded.synced_at').bind(appointmentId, eventId, start.slice(0, 10), fingerprint, now)
     for (const c of plan.creates) {
       const id = c.eventId ?? crypto.randomUUID(); const e = c.event
       statements.push(env.CALENDAR_DB.prepare(`INSERT INTO calendar_events (workspace_id,id,title,start_at,end_at,is_all_day,calendar_id,description,location,source,revision,created_at,updated_at,department_key) VALUES (?,?,?,?,?,?,?,?,?,'calendar',1,?,?,?)`).bind(workspaceId, id, e.title, e.start, e.end, e.isAllDay ? 1 : 0, e.calendarId, e.description, e.location, now, now, e.departmentKey))
       statements.push(outbox(env, workspaceId, id, 'calendar.event.created', { event: { id, workspaceId, ...e, source: 'calendar', revision: 1, createdAt: now, updatedAt: now } }, now))
       statements.push(mapStatement(c.appointmentId, id, e.start, c.fingerprint))
+      statements.push(audit('sync.created', e.departmentKey, id, { title: e.title, changes: ['Added from AccuLynx'], after: after(e) }))
     }
     for (const u of plan.updates) {
       const e = u.event; const revision = u.revision + 1
-      statements.push(env.CALENDAR_DB.prepare(`UPDATE calendar_events SET title=?,start_at=?,end_at=?,is_all_day=?,calendar_id=?,description=?,location=?,source='calendar',revision=?,updated_at=?,department_key=? WHERE workspace_id=? AND id=?`).bind(e.title, e.start, e.end, e.isAllDay ? 1 : 0, e.calendarId, e.description, e.location, revision, now, e.departmentKey, workspaceId, u.eventId))
-      statements.push(outbox(env, workspaceId, u.eventId, 'calendar.event.updated', { event: { id: u.eventId, workspaceId, ...e, source: 'calendar', revision, updatedAt: now } }, now))
-      statements.push(mapStatement(u.appointmentId, u.eventId, e.start, u.fingerprint))
+      // Revision guard: a person's save between the read above and this write wins, and the next run sees it as an edit.
+      statements.push(env.CALENDAR_DB.prepare(`UPDATE calendar_events SET title=?,start_at=?,end_at=?,is_all_day=?,calendar_id=?,description=?,location=?,source='calendar',revision=?,updated_at=?,department_key=? WHERE workspace_id=? AND id=? AND revision=? AND updated_at<=?`).bind(e.title, e.start, e.end, e.isAllDay ? 1 : 0, e.calendarId, e.description, e.location, revision, now, e.departmentKey, workspaceId, u.eventId, u.revision, u.row.synced_at ?? now))
+      const done = written(u.eventId, revision)
+      statements.push(env.CALENDAR_DB.prepare(`INSERT INTO calendar_webhook_outbox (id,workspace_id,event_id,event_type,payload_json,status,attempts,next_attempt_at,created_at,updated_at) SELECT ?,?,?,'calendar.event.updated',?,'pending',0,?,?,? WHERE ${done.sql}`)
+        .bind(crypto.randomUUID(), workspaceId, u.eventId, JSON.stringify({ event: { id: u.eventId, workspaceId, ...e, source: 'calendar', revision, updatedAt: now } }), now, now, now, ...done.values))
+      statements.push(env.CALENDAR_DB.prepare(`INSERT INTO acculynx_appointments (appointment_id,event_id,start_date,fingerprint,synced_at) SELECT ?,?,?,?,? WHERE ${done.sql} ON CONFLICT(appointment_id) DO UPDATE SET event_id=excluded.event_id,start_date=excluded.start_date,fingerprint=excluded.fingerprint,synced_at=excluded.synced_at`).bind(u.appointmentId, u.eventId, e.start.slice(0, 10), u.fingerprint, now, ...done.values))
+      statements.push(audit('sync.updated', e.departmentKey, u.eventId, { title: e.title, changes: ['Updated from AccuLynx'], before: boardCopy(u.row), after: after(e) }, done))
+    }
+    // A person changed the board copy since the last sync: keep it, log what AccuLynx has now, and stop re-reporting
+    // the same AccuLynx version (the fingerprint moves on; synced_at does not, so the board copy stays protected).
+    for (const c of plan.conflicts) {
+      if (c.kind === 'update') {
+        statements.push(audit('event.sync_conflict', c.row.department_key ?? 'general', c.eventId, { title: c.row.title ?? '', changes: ['AccuLynx changed this appointment after it was edited on the board; the board copy was kept.'], before: boardCopy(c.row), after: after(c.event!) }))
+        statements.push(env.CALENDAR_DB.prepare('UPDATE acculynx_appointments SET fingerprint=? WHERE appointment_id=?').bind(c.fingerprint!, c.appointmentId))
+      } else if (!deletesBlocked) {
+        // Gone from AccuLynx but edited here: keep the board copy and let go of it (the sync no longer owns it).
+        statements.push(audit('event.sync_conflict', c.row.department_key ?? 'general', c.eventId, { title: c.row.title ?? '', changes: ['AccuLynx removed this appointment after it was edited on the board; the board copy was kept.'], before: boardCopy(c.row) }))
+        statements.push(env.CALENDAR_DB.prepare('DELETE FROM acculynx_appointments WHERE appointment_id=?').bind(c.appointmentId))
+      }
     }
     if (!deletesBlocked) for (const d of plan.deletes) {
       if (d.revision !== null) {
         statements.push(env.CALENDAR_DB.prepare('DELETE FROM calendar_events WHERE workspace_id=? AND id=?').bind(workspaceId, d.event_id))
         statements.push(outbox(env, workspaceId, d.event_id, 'calendar.event.deleted', { event: { id: d.event_id, workspaceId, revision: d.revision + 1, updatedAt: now } }, now))
+        statements.push(audit('sync.deleted', d.department_key ?? 'general', d.event_id, { title: d.title ?? '', changes: ['Removed in AccuLynx'], before: boardCopy(d) }))
       }
       statements.push(env.CALENDAR_DB.prepare('DELETE FROM acculynx_appointments WHERE appointment_id=?').bind(d.appointment_id))
     }
     for (let i = 0; i < statements.length; i += 60) await env.CALENDAR_DB.batch(statements.slice(i, i + 60))
-    const result = { ok: true, ranAt: now, windows: windows.length, fetched: appointments.size, created: plan.creates.length, updated: plan.updates.length, deleted: deletesBlocked ? 0 : plan.deletes.length, deletesBlocked, backfillCursor: nextCursor.toString() }
+    const result = { ok: true, ranAt: now, windows: windows.length, fetched: appointments.size, created: plan.creates.length, updated: plan.updates.length, deleted: deletesBlocked ? 0 : plan.deletes.length, conflicts: plan.conflicts.length, deletesBlocked, backfillCursor: nextCursor.toString() }
     await env.CALENDAR_DB.batch([writeState(env, 'backfill_cursor', nextCursor.toString(), now), writeState(env, 'last_result', JSON.stringify(result), now)])
     console.log(JSON.stringify({ msg: 'acculynx_sync', ...result }))
     return result

@@ -1,5 +1,6 @@
 // Dispatch rules shared by the Worker and the browser: no I/O, no bindings.
 import { Temporal } from 'temporal-polyfill'
+import { isWorkingDay } from './work-calendar'
 
 export const SERVICES = ['Inspection', 'Installation', 'Repair', 'Follow-up'] as const
 export const STATUSES = ['Scheduled', 'Confirmed', 'En route', 'On site', 'Complete', 'Canceled'] as const
@@ -23,6 +24,8 @@ export type Job = {
   /** Read-only text that came with an AccuLynx appointment. */
   details: string; fromAccuLynx: boolean
   allDay: boolean; date: string; lastDate: string; time: number; minutes: number; createdAt?: string
+  /** AccuLynx job id the work-orders material check runs against; materialCheck is the last answer (ok, exception, unverified). */
+  acculynxJobId?: string | null; materialCheck?: string | null
   opening?: Opening | null
 }
 export type Opening = { date: string; time: number }
@@ -51,12 +54,12 @@ export function guessService(text: string): Service {
   return 'Inspection'
 }
 
-/** Next weekday opening: 8 AM–5 PM, half-hour steps, 30 minutes clear on both sides, within 14 days, never in the past. Times are epoch seconds. */
+/** Next working-day opening (no weekends, no federal holidays): 8 AM–5 PM, half-hour steps, 30 minutes clear on both sides, within 14 days, never in the past. Times are epoch seconds. */
 export function nextOpening(busy: Busy[], minutes: number, now: number, timezone: string): Opening | null {
   const gap = BUFFER_MINUTES * 60
   const today = Temporal.Instant.fromEpochMilliseconds(now * 1000).toZonedDateTimeISO(timezone).toPlainDate()
   for (let offset = 0; offset < SEARCH_DAYS; offset += 1) {
-    const day = today.add({ days: offset }); if (day.dayOfWeek > 5) continue
+    const day = today.add({ days: offset }); if (!isWorkingDay(day.toString())) continue
     const midnight = Math.floor(day.toZonedDateTime({ timeZone: timezone, plainTime: '08:00' }).epochMilliseconds / 1000) - DAY_START * 60
     for (let time = DAY_START; time + minutes <= DAY_END; time += 30) {
       const start = midnight + time * 60; const end = start + minutes * 60
@@ -70,3 +73,15 @@ export function nextOpening(busy: Busy[], minutes: number, now: number, timezone
 export const nameKey = (name: string) => name.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim().split(' ').sort().join(' ')
 /** Street line of an address, or '' when there is no house number to compare. */
 export function streetKey(location: string) { const street = location.split(',')[0].toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim(); return /^\d+ \p{L}/u.test(street) ? street : '' }
+
+/** One crew or person, however it was typed: "crew a", " Crew  A " and "Crew A" are the same assignee. ASCII-only
+ *  lowercasing so it matches SQLite's lower() in the clash check (see store.ASSIGNEE_SQL). */
+export const assigneeKey = (name: string) => name.trim().replace(/\s+/gu, ' ').replace(/[A-Z]/gu, (c) => c.toLowerCase())
+/** How an assignee is stored: trimmed, single spaces, case kept. */
+export const cleanAssignee = (name: string) => name.trim().replace(/\s+/gu, ' ')
+
+// Money stays off the board for Limited (viewer) staff: amounts after $, before %, or after a money word.
+const MONEY_WORDS = /(\b(?:prices?|costs?|totals?|contracts?|margins?|precios?|costos?|pagos?)\b[^\d\n]{0,24}?)\d+(?:,\d{3})*(?:\.\d+)?/giu
+export function redactMoney(text: string) {
+  return text.replace(/(?:US)?\$\s*\d+(?:,\d{3})*(?:\.\d+)?(?:\s?[kKmM]\b)?/gu, () => '$•••').replace(/\d+(?:,\d{3})*(?:\.\d+)?\s?%/gu, () => '••%').replace(MONEY_WORDS, (_, lead: string) => `${lead}•••`)
+}
