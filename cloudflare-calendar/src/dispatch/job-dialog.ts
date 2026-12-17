@@ -47,11 +47,11 @@ export function jobDialog(ctx: DialogContext, job: Job | null, prefill: Prefill 
       <label class="check"><input type="checkbox" name="urgent"${value.urgent ? ' checked' : ''}> Urgent: water coming in now</label>
       <label>Field notes<textarea name="notes" rows="4" maxlength="4000">${esc(value.notes)}</textarea></label>
     </fieldset>
-    ${job?.details ? `<details><summary>From AccuLynx</summary><p class="hint">Changes here stay in dispatch and the CRM. AccuLynx itself is not changed, and if the appointment moves there, it moves here.</p><pre>${esc(job.details)}</pre></details>` : ''}
+    ${job?.details ? `<details><summary>From AccuLynx</summary><p class="hint">Changes here stay in dispatch and the CRM. AccuLynx itself is not changed. If the appointment moves there, it moves here, unless it was changed on the board: then the board copy is kept and the clash is logged.</p><pre>${esc(job.details)}</pre></details>` : ''}
     ${job && !job.request ? `<details${job.status === 'On site' || job.status === 'Complete' ? ' open' : ''}><summary>Closeout</summary><div class="closeout">${CLOSEOUT.map((step) => { const done = job.closeout[step.key]; return `<label class="check"><input type="checkbox" data-closeout="${step.key}"${done ? ' checked' : ''}${edit && (!step.lead || lead) ? '' : ' disabled'}><span>${step.label}${done ? `<small>${esc(done.by)}, ${new Date(done.at).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}</small>` : step.lead && !lead ? '<small>Manager only</small>' : ''}</span></label>` }).join('')}
       <p class="links"><a href="https://photos.wcpr.pro" target="_blank" rel="noopener">Job photos</a><a href="https://workorders.wcpr.pro" target="_blank" rel="noopener">Work orders</a><a href="https://crew.wcpr.pro" target="_blank" rel="noopener">Crew time clock</a></p></div></details>` : ''}
     <div id="draft-box" class="draft" hidden></div>
-    <div class="actions">${edit ? `<button class="primary" id="save">${job ? 'Save' : 'Add'}</button>` : '<p class="hint">You can look at this department but not change it.</p>'}<button type="button" id="draft">Draft update</button>${job && edit && !job.fromAccuLynx ? '<button type="button" class="danger" id="delete">Delete</button>' : ''}</div></form>`)
+    <div class="actions">${edit ? `<button class="primary" id="save">${job ? 'Save' : 'Add'}</button>` : '<p class="hint">You can look at this department but not change it.</p>'}<button type="button" id="draft">Draft update</button>${job && edit && !job.fromAccuLynx && !job.id.startsWith('mail-') ? '<button type="button" class="danger" id="delete">Delete</button>' : ''}</div></form>`)
   const form = root.querySelector<HTMLFormElement>('#job-form')!; const field = <T extends HTMLInputElement>(name: string) => form.elements.namedItem(name) as T
   const started = { date: value.date, time: field('time').value, minutes: field('minutes').value }
   const on = (selector: string, run: () => unknown) => root.querySelector(selector)?.addEventListener('click', run)
@@ -59,12 +59,18 @@ export function jobDialog(ctx: DialogContext, job: Job | null, prefill: Prefill 
   async function send(method: string, path: string, body: unknown, message: string) {
     panelError(''); const buttons = [...root.querySelectorAll<HTMLButtonElement>('button')]; buttons.forEach((button) => { button.disabled = true })
     try { const saved = await api<{ job: Job } | undefined>(`/api/dispatch${path}`, method, body); toast(message); return { job: saved?.job ?? null } }
-    catch (caught) { if (caught instanceof ApiError && caught.duplicate) offerDuplicate(caught); else panelError((caught as Error).message); return null }
+    catch (caught) { if (caught instanceof ApiError && caught.duplicate) offerDuplicate(caught); else if (caught instanceof ApiError && caught.offDay && method !== 'DELETE') offerOffDay(caught, method, path, body, message); else panelError((caught as Error).message); return null }
     finally { buttons.forEach((button) => { button.disabled = false }) }
   }
   function offerDuplicate(found: ApiError) {
     panelError(found.message); const box = document.createElement('span'); box.className = 'choice'; box.innerHTML = '<button type="button">Open that one</button><button type="button">Add anyway</button>'; document.getElementById('modal-error')!.insertAdjacentElement('beforeend', box)
     const [open, anyway] = box.querySelectorAll('button'); open.onclick = () => ctx.onSaved(null, found.duplicate); anyway.onclick = () => void submit(true)
+  }
+  // A weekend or holiday date needs a reason; it goes to the audit log with the save.
+  function offerOffDay(found: ApiError, method: string, path: string, body: unknown, message: string) {
+    panelError(found.message); const box = document.createElement('span'); box.className = 'choice'; box.innerHTML = '<input type="text" maxlength="200" placeholder="Why this day (e.g. customer asked, storm)" aria-label="Reason to work this day"><button type="button">Save with this reason</button>'; document.getElementById('modal-error')!.insertAdjacentElement('beforeend', box)
+    const input = box.querySelector('input')!; input.focus()
+    box.querySelector('button')!.onclick = async () => { const reason = input.value.trim(); if (reason.length < 3) return input.focus(); const result = await send(method, path, { ...(body as Record<string, unknown>), offDay: { reason } }, message); if (result) { closePanel(); ctx.onSaved(result.job) } }
   }
   async function submit(allowDuplicate = false) {
     const date = field('date').value; const time = fromTime(field('time').value); const length = Number(field('minutes').value)

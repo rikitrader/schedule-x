@@ -27,6 +27,8 @@ export interface Env {
   // WCPR dispatch board only: the crew app's roster (CrewRpc) and the model that drafts requests from a pasted message.
   CREW?: { catalog(): Promise<{ crews: Array<{ id: string; name: string }> }> }
   AI?: Ai
+  // WCPR dispatch board: the work-orders app's material check (WorkOrdersRpc.readiness). Absent or failing = "unverified".
+  WORKORDERS?: { readiness(input: { acculynxId: string; date: string; stage: 'dispatch' | 'start' }): Promise<import('./dispatch/material').Readiness> }
   // MiPolitico only: "true" retires the shared admin password and requires the hub for every page.
   HUB_REQUIRED?: string
   // "wcpr" serves the vendored West Coast Precision Roofing kit (public/brand/) on this tenant only.

@@ -2,13 +2,15 @@
 import { Temporal } from 'temporal-polyfill'
 import { toZoned } from '../event-time'
 import { employeeWorkspace, timezone, type Env } from '../tenant'
-import { BUFFER_MINUTES, clock, guessService, nameKey, shortDate, streetKey, type Busy, type Closeout, type Job, type Service, type Status } from './rules'
+import { ClientError } from '../util'
+import { BUFFER_MINUTES, assigneeKey, clock, guessService, nameKey, shortDate, streetKey, type Busy, type Closeout, type Job, type Service, type Status } from './rules'
 
 export type ScheduleRow = {
   id: string; department_key: string; title: string; start_at: string; end_at: string; is_all_day: number; description: string; location: string; revision: number
   service: string | null; status: string; notes: string; urgent: number; closeout_json: string; assignee: string; own_assignee: string | null; start_ts: number; end_ts: number
+  updated_at: string; acculynx_job_id: string | null; material_check: string | null
 }
-export type RequestRow = { id: string; department_key: string; title: string; location: string; service: string | null; assignee: string | null; status: string; notes: string; urgent: number; closeout_json: string; minutes: number; created_at: string }
+export type RequestRow = { id: string; department_key: string; title: string; location: string; service: string | null; assignee: string | null; status: string; notes: string; urgent: number; closeout_json: string; minutes: number; created_at: string; acculynx_job_id?: string | null; material_check?: string | null }
 
 export const isAccuLynx = (description: string) => /\nAccuLynx #[\w-]+$/u.test(`\n${description}`)
 const LOOKBACK = 62 * 86400 // a job longer than two months is not a thing; keeps the range query on the index
@@ -18,7 +20,7 @@ export function jobFromRow(row: ScheduleRow, tz: string): Job {
   const base = {
     id: row.id, request: false, departmentKey: row.department_key, title: row.title, location: row.location, assignee: row.assignee, status: row.status as Status, urgent: row.urgent === 1,
     service: (row.service as Service | null) ?? guessService(`${row.title}\n${row.description}`), serviceGuessed: !row.service, closeout: JSON.parse(row.closeout_json) as Closeout,
-    notes: synced ? row.notes : row.description, details: synced ? row.description : '', fromAccuLynx: synced, allDay,
+    notes: synced ? row.notes : row.description, details: synced ? row.description : '', fromAccuLynx: synced, allDay, acculynxJobId: row.acculynx_job_id ?? null, materialCheck: row.material_check ?? null,
   }
   if (allDay) {
     // All-day ends are exclusive: a one-day event ends on the next date.
@@ -32,7 +34,7 @@ export function jobFromRow(row: ScheduleRow, tz: string): Job {
 export const jobFromRequest = (row: RequestRow): Job => ({
   id: row.id, request: true, departmentKey: row.department_key, title: row.title, location: row.location, assignee: row.assignee ?? '', status: row.status as Status, urgent: row.urgent === 1,
   service: (row.service as Service | null) ?? 'Inspection', serviceGuessed: false, closeout: JSON.parse(row.closeout_json) as Closeout, notes: row.notes, details: '', fromAccuLynx: false,
-  allDay: false, date: '', lastDate: '', time: 540, minutes: row.minutes, createdAt: row.created_at,
+  allDay: false, date: '', lastDate: '', time: 540, minutes: row.minutes, createdAt: row.created_at, acculynxJobId: row.acculynx_job_id ?? null, materialCheck: row.material_check ?? null,
 })
 
 const marks = (values: unknown[]) => values.map(() => '?').join(',')
@@ -65,8 +67,8 @@ export async function sameCustomer(env: Env, departments: string[], name: string
 
 /** What an assignee already has from now on, whatever department it sits in. */
 export async function busyTimes(env: Env, assignee: string, now: number): Promise<Busy[]> {
-  const rows = await env.CALENDAR_DB.prepare("SELECT start_ts AS start, end_ts AS end FROM dispatch_schedule WHERE workspace_id=? AND assignee=? AND status<>'Canceled' AND start_at>=? AND end_ts>?")
-    .bind(employeeWorkspace(env), assignee, isoDay(now - LOOKBACK), now - BUFFER_MINUTES * 60).all<Busy>()
+  const rows = await env.CALENDAR_DB.prepare(`SELECT start_ts AS start, end_ts AS end FROM dispatch_schedule s WHERE workspace_id=? AND ${ASSIGNEE_SQL}=? AND status<>'Canceled' AND start_at>=? AND end_ts>?`)
+    .bind(employeeWorkspace(env), assigneeKey(assignee), isoDay(now - LOOKBACK), now - BUFFER_MINUTES * 60).all<Busy>()
   return rows.results
 }
 
@@ -84,22 +86,28 @@ export async function assignees(env: Env) {
 
 // ---- Writing. Every save is one D1 batch (a transaction): the slot check and the write cannot be split by another dispatcher. ----
 
+export type { Condition }
 export type Slot = { start: string; end: string; startTs: number; endTs: number }
-export type Saved = { id: string; departmentKey: string; title: string; location: string; description: string; service: Service | null; assignee: string | null; status: Status; notes: string; urgent: boolean; closeout: Closeout; minutes: number }
+export type Saved = { id: string; departmentKey: string; title: string; location: string; description: string; service: Service | null; assignee: string | null; status: Status; notes: string; urgent: boolean; closeout: Closeout; minutes: number; acculynxJobId?: string | null; materialCheck?: string | null }
 
+/** A local start time. A time the clock skips (2:30 AM on the March change) is refused, never moved to 3:30. */
 export function slotFor(env: Env, date: string, time: number, minutes: number): Slot {
-  const start = Temporal.PlainDate.from(date).toZonedDateTime({ timeZone: timezone(env), plainTime: Temporal.PlainTime.from({ hour: Math.floor(time / 60), minute: time % 60 }) }); const end = start.add({ minutes })
+  const wanted = Temporal.PlainTime.from({ hour: Math.floor(time / 60), minute: time % 60 })
+  const start = Temporal.PlainDate.from(date).toZonedDateTime({ timeZone: timezone(env), plainTime: wanted }); const end = start.add({ minutes })
+  if (!start.toPlainTime().equals(wanted)) throw new ClientError(`${clock(time)} does not exist on ${shortDate(date)}: the clocks jump forward an hour. Pick another start time.`)
   return { start: start.toString({ smallestUnit: 'minute' }), end: end.toString({ smallestUnit: 'minute' }), startTs: start.epochMilliseconds / 1000, endTs: end.epochMilliseconds / 1000 }
 }
 
 type Condition = { sql: string; values: unknown[] }
-const ALWAYS: Condition = { sql: '1=1', values: [] }
+export const ALWAYS: Condition = { sql: '1=1', values: [] }
+/** The view's assignee as an assigneeKey(): trimmed, runs of spaces folded, ASCII lowercase. */
+export const ASSIGNEE_SQL = "lower(replace(replace(replace(trim(s.assignee), '    ', ' '), '  ', ' '), '  ', ' '))"
 const overlap = (env: Env, id: string, assignee: string, slot: { startTs: number; endTs: number }): Condition => ({
-  sql: "SELECT %s FROM dispatch_schedule s WHERE s.workspace_id=? AND s.id<>? AND s.assignee=? AND s.status<>'Canceled' AND s.start_at>=? AND s.start_ts<? AND s.end_ts>?",
-  values: [employeeWorkspace(env), id, assignee, isoDay(slot.startTs - LOOKBACK), slot.endTs + BUFFER_MINUTES * 60, slot.startTs - BUFFER_MINUTES * 60],
+  sql: `SELECT %s FROM dispatch_schedule s WHERE s.workspace_id=? AND s.id<>? AND ${ASSIGNEE_SQL}=? AND s.status<>'Canceled' AND s.start_at>=? AND s.start_ts<? AND s.end_ts>?`,
+  values: [employeeWorkspace(env), id, assigneeKey(assignee), isoDay(slot.startTs - LOOKBACK), slot.endTs + BUFFER_MINUTES * 60, slot.startTs - BUFFER_MINUTES * 60],
 })
 export function slotFree(env: Env, id: string, assignee: string, slot: { startTs: number; endTs: number } | null): Condition {
-  if (!slot || !assignee) return ALWAYS
+  if (!slot || !assigneeKey(assignee)) return ALWAYS
   const clash = overlap(env, id, assignee, slot); return { sql: `NOT EXISTS (${clash.sql.replace('%s', '1')})`, values: clash.values }
 }
 
@@ -111,10 +119,10 @@ export async function clashMessage(env: Env, id: string, assignee: string, slot:
   return `${assignee} already has ${visible(row.department_key) ? job.title : 'another job'} on ${when}. Leave 30 minutes between jobs, or pick another time or crew.`
 }
 
-const metaStatement = (env: Env, job: Saved, isRequest: boolean, now: string, when: Condition) => env.CALENDAR_DB.prepare(`INSERT INTO dispatch_jobs (workspace_id,id,is_request,department_key,service,assignee,status,notes,urgent,closeout_json,title,location,minutes,created_at,updated_at)
-  SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,? WHERE ${when.sql}
-  ON CONFLICT(workspace_id,id) DO UPDATE SET is_request=excluded.is_request,department_key=excluded.department_key,service=excluded.service,assignee=excluded.assignee,status=excluded.status,notes=excluded.notes,urgent=excluded.urgent,closeout_json=excluded.closeout_json,title=excluded.title,location=excluded.location,minutes=excluded.minutes,updated_at=excluded.updated_at`)
-  .bind(employeeWorkspace(env), job.id, isRequest ? 1 : 0, job.departmentKey, job.service, job.assignee, job.status, job.notes, job.urgent ? 1 : 0, JSON.stringify(job.closeout), isRequest ? job.title : '', isRequest ? job.location : '', job.minutes, now, now, ...when.values)
+const metaStatement = (env: Env, job: Saved, isRequest: boolean, now: string, when: Condition) => env.CALENDAR_DB.prepare(`INSERT INTO dispatch_jobs (workspace_id,id,is_request,department_key,service,assignee,status,notes,urgent,closeout_json,title,location,minutes,created_at,updated_at,acculynx_job_id,material_check)
+  SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,? WHERE ${when.sql}
+  ON CONFLICT(workspace_id,id) DO UPDATE SET is_request=excluded.is_request,department_key=excluded.department_key,service=excluded.service,assignee=excluded.assignee,status=excluded.status,notes=excluded.notes,urgent=excluded.urgent,closeout_json=excluded.closeout_json,title=excluded.title,location=excluded.location,minutes=excluded.minutes,updated_at=excluded.updated_at,acculynx_job_id=excluded.acculynx_job_id,material_check=excluded.material_check`)
+  .bind(employeeWorkspace(env), job.id, isRequest ? 1 : 0, job.departmentKey, job.service, job.assignee, job.status, job.notes, job.urgent ? 1 : 0, JSON.stringify(job.closeout), isRequest ? job.title : '', isRequest ? job.location : '', job.minutes, now, now, job.acculynxJobId ?? null, job.materialCheck ?? null, ...when.values)
 
 // The CRM hears about a change only if the change itself was accepted.
 const outboxWhen = (env: Env, eventId: string, type: string, event: unknown, now: string, when: Condition) => env.CALENDAR_DB.prepare(`INSERT INTO calendar_webhook_outbox (id,workspace_id,event_id,event_type,payload_json,status,attempts,next_attempt_at,created_at,updated_at) SELECT ?,?,?,?,?,'pending',0,?,?,? WHERE ${when.sql}`)
@@ -134,27 +142,31 @@ export async function saveRequest(env: Env, job: Saved, now: string, replaces?: 
   ]))
 }
 
-export async function createEvent(env: Env, job: Saved, slot: Slot, free: Condition, now: string) {
+/** The statements of a new booking; the first (the event) runs only when `free` holds, the rest only if it ran. */
+export function createStatements(env: Env, job: Saved, slot: Slot, free: Condition, now: string) {
   const workspaceId = employeeWorkspace(env); const done = written(env, job.id, 1, now)
   const event = { id: job.id, workspaceId, departmentKey: job.departmentKey, title: job.title, start: slot.start, end: slot.end, isAllDay: false, calendarId: 'team', description: job.description, location: job.location, source: 'calendar', revision: 1, createdAt: now, updatedAt: now }
-  return accepted(await env.CALENDAR_DB.batch([
+  return [
     env.CALENDAR_DB.prepare(`INSERT INTO calendar_events (workspace_id,id,title,start_at,end_at,is_all_day,calendar_id,description,location,source,revision,created_at,updated_at,department_key) SELECT ?,?,?,?,?,0,'team',?,?,'calendar',1,?,?,? WHERE ${free.sql}`).bind(workspaceId, job.id, job.title, slot.start, slot.end, job.description, job.location, now, now, job.departmentKey, ...free.values),
     outboxWhen(env, job.id, 'calendar.event.created', event, now, done), metaStatement(env, job, false, now, done),
-  ]))
+  ]
 }
+export async function createEvent(env: Env, job: Saved, slot: Slot, free: Condition, now: string) { return accepted(await env.CALENDAR_DB.batch(createStatements(env, job, slot, free, now))) }
 
-export async function updateEvent(env: Env, existing: ScheduleRow, job: Saved, slot: Slot | null, free: Condition, now: string) {
+/** The statements of a change to a booked job; the first runs only on the revision it was read at and when `free` holds. */
+export function updateStatements(env: Env, existing: ScheduleRow, job: Saved, slot: Slot | null, free: Condition, now: string) {
   const start = slot?.start ?? existing.start_at; const end = slot?.end ?? existing.end_at; const isAllDay = slot ? 0 : existing.is_all_day
   const eventChanged = Boolean(slot) || job.title !== existing.title || job.location !== existing.location || job.description !== existing.description || job.departmentKey !== existing.department_key
   // Status, crew and notes are dispatch-only: they leave the calendar event (and so the CRM and the AccuLynx fingerprint) alone.
-  if (!eventChanged) return accepted(await env.CALENDAR_DB.batch([metaStatement(env, job, false, now, free)]))
+  if (!eventChanged) return [metaStatement(env, job, false, now, free)]
   const workspaceId = employeeWorkspace(env); const revision = existing.revision + 1; const done = written(env, job.id, revision, now)
   const event = { id: job.id, workspaceId, departmentKey: job.departmentKey, title: job.title, start, end, isAllDay: isAllDay === 1, calendarId: 'team', description: job.description, location: job.location, source: 'calendar', revision, updatedAt: now }
-  return accepted(await env.CALENDAR_DB.batch([
+  return [
     env.CALENDAR_DB.prepare(`UPDATE calendar_events SET title=?,start_at=?,end_at=?,is_all_day=?,description=?,location=?,source='calendar',revision=?,updated_at=?,department_key=? WHERE workspace_id=? AND id=? AND revision=? AND ${free.sql}`).bind(job.title, start, end, isAllDay, job.description, job.location, revision, now, job.departmentKey, workspaceId, job.id, existing.revision, ...free.values),
     outboxWhen(env, job.id, 'calendar.event.updated', event, now, done), metaStatement(env, job, false, now, done),
-  ]))
+  ]
 }
+export async function updateEvent(env: Env, existing: ScheduleRow, job: Saved, slot: Slot | null, free: Condition, now: string) { return accepted(await env.CALENDAR_DB.batch(updateStatements(env, existing, job, slot, free, now))) }
 
 export async function removeJob(env: Env, id: string, existing: ScheduleRow | null, now: string) {
   const workspaceId = employeeWorkspace(env); const statements: D1PreparedStatement[] = []

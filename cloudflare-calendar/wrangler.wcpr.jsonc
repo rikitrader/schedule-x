@@ -18,7 +18,9 @@
     // Project-hub SSO: this project's own hub only (sessions from another hub are unknown to it).
     { "binding": "HUB", "service": "wcpr-hub", "entrypoint": "HubRpc" },
     // Crew roster for the dispatch board's "Assigned to" list (read only: catalog()).
-    { "binding": "CREW", "service": "wcpr-crew", "entrypoint": "CrewRpc" }
+    { "binding": "CREW", "service": "wcpr-crew", "entrypoint": "CrewRpc" },
+    // Material gate for dated installs and repairs (readiness()). A build without that method means "unverified", not a refusal.
+    { "binding": "WORKORDERS", "service": "wcpr-workorders", "entrypoint": "WorkOrdersRpc" }
   ],
   // Drafts a request from a pasted customer message; a person reviews and saves it.
   "ai": { "binding": "AI" },

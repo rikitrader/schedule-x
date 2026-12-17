@@ -2,10 +2,11 @@
 import { WorkerEntrypoint } from 'cloudflare:workers'
 import { addChatRequest, type ChatRequest } from './dispatch/chat-intake'
 import { bookFromEmail, cancelFromEmail, type EmailBooking } from './dispatch/email-booking'
+import { crmDelete, crmPut, type CrmResult } from './dispatch/crm-guard'
 import { adminPasswordLogin, adminPasswordLogout, adminPasswordSession } from './admin-password'
 import { bearerToken, principalFromHub, resolvePrincipal, type Principal } from './auth'
 import { brandAsset, WCPR_RED, wcprHead, wcprIcon, wcprLogo } from './brand'
-import { handleAdmin, handleEmployeeApi, type EventDeps } from './departments'
+import { EVENT_WRITE_PATH, dispatchBoard, handleAdmin, handleEmployeeApi, type EventDeps } from './departments'
 import { hubConfigured, hubDeniedPage, hubFixUrl, hubHome, hubIdentity, hubLoginRedirect, hubRequired, pendingReturn } from './hub'
 import { isMessageKey, t, type Locale } from './i18n'
 import { brandName, crmHost, employeeMode, employeeWorkspace, isDefaultTenant, locale, serviceName, timezone, wcprKit, type Env } from './tenant'
@@ -87,12 +88,22 @@ async function handleInternalApi(request: Request, env: Env) {
   if (request.method !== 'GET' && !/^[A-Za-z0-9][A-Za-z0-9_-]{7,127}$/u.test(requestId)) return error('Identificador de solicitud inválido.', 400)
   if (request.method !== 'GET') { const replay = await env.CALENDAR_DB.prepare('SELECT response_status as status,response_json as body FROM calendar_service_requests WHERE request_id=? AND workspace_id=?').bind(requestId, workspaceId).first<{ status: number; body: string | null }>(); if (replay) return new Response(replay.body, { status: replay.status, headers: replay.body ? { 'content-type': 'application/json; charset=utf-8' } : {} }) }
   if (request.method === 'GET' && !eventId) { const rows = await env.CALENDAR_DB.prepare('SELECT * FROM calendar_events WHERE workspace_id=? ORDER BY start_at,id LIMIT 5000').bind(workspaceId).all(); return json({ workspaceId, events: rows.results.map((row) => eventFromRow(row as EventRow)) }) }
+  // The dispatch board guards CRM writes (revision, unsent board changes, crew clashes) and audits each one.
+  const remember = async (result: CrmResult, wrap: boolean) => {
+    const row = wrap && result.status === 200 ? await env.CALENDAR_DB.prepare('SELECT * FROM calendar_events WHERE workspace_id=? AND id=?').bind(workspaceId, eventId).first() : null
+    const responseBody = result.status === 204 ? null : JSON.stringify(row ? { event: eventFromRow(row as EventRow), ...(result.body ?? {}) } : result.body)
+    await env.CALENDAR_DB.prepare('INSERT INTO calendar_service_requests (request_id,workspace_id,method,path,response_status,response_json,received_at) VALUES (?,?,?,?,?,?,?)').bind(requestId, workspaceId, request.method, url.pathname, result.status, responseBody, new Date().toISOString()).run()
+    return new Response(responseBody, { status: result.status, headers: responseBody ? { 'content-type': 'application/json; charset=utf-8' } : {} })
+  }
   if (request.method === 'PUT' && eventId && validEventId(eventId)) {
     const body = JSON.parse(rawBody) as Record<string, unknown>; const input = validateEvent(body); const revision = Math.max(1, Number(body.revision ?? 1)); const now = typeof body.updatedAt === 'string' && !Number.isNaN(Date.parse(body.updatedAt)) ? body.updatedAt : new Date().toISOString()
     await ensureWorkspace(env, workspaceId, typeof body.workspaceName === 'string' ? body.workspaceName : workspaceId, 'crm')
+    // Board time, not the CRM's clock: the AccuLynx sync compares it with its own last run to spot a person's edit.
+    if (dispatchBoard(env)) return remember(await crmPut(env, workspaceId, eventId, input, revision, new Date().toISOString()), true)
     await env.CALENDAR_DB.prepare(`INSERT INTO calendar_events (workspace_id,id,title,start_at,end_at,is_all_day,calendar_id,description,location,source,revision,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,'crm',?,?,?) ON CONFLICT(workspace_id,id) DO UPDATE SET title=excluded.title,start_at=excluded.start_at,end_at=excluded.end_at,is_all_day=excluded.is_all_day,calendar_id=excluded.calendar_id,description=excluded.description,location=excluded.location,source='crm',revision=excluded.revision,updated_at=excluded.updated_at WHERE excluded.revision>=calendar_events.revision`).bind(workspaceId, eventId, input.title, input.start, input.end, input.isAllDay ? 1 : 0, input.calendarId, input.description, input.location, revision, now, now).run()
     const row = await env.CALENDAR_DB.prepare('SELECT * FROM calendar_events WHERE workspace_id=? AND id=?').bind(workspaceId, eventId).first(); const responseBody = JSON.stringify({ event: eventFromRow(row as EventRow) }); await env.CALENDAR_DB.prepare('INSERT INTO calendar_service_requests (request_id,workspace_id,method,path,response_status,response_json,received_at) VALUES (?,?,?,?,200,?,?)').bind(requestId, workspaceId, request.method, url.pathname, responseBody, new Date().toISOString()).run(); return new Response(responseBody, { headers: { 'content-type': 'application/json; charset=utf-8' } })
   }
+  if (request.method === 'DELETE' && eventId && validEventId(eventId) && dispatchBoard(env)) return remember(await crmDelete(env, workspaceId, eventId, url.searchParams.get('revision'), new Date().toISOString()), false)
   if (request.method === 'DELETE' && eventId && validEventId(eventId)) { await env.CALENDAR_DB.prepare('DELETE FROM calendar_events WHERE workspace_id=? AND id=?').bind(workspaceId, eventId).run(); await env.CALENDAR_DB.prepare('INSERT INTO calendar_service_requests (request_id,workspace_id,method,path,response_status,response_json,received_at) VALUES (?,?,?,?,204,NULL,?)').bind(requestId, workspaceId, request.method, url.pathname, new Date().toISOString()).run(); return new Response(null, { status: 204 }) }
   return error('Método no permitido.', 405)
 }
@@ -197,13 +208,15 @@ async function serveAsset(request: Request, env: Env) {
   return response
 }
 const AGENT_PATHS = /^\/api\/(?:departments|dispatch\/jobs|events(?:\/[A-Za-z0-9][A-Za-z0-9_.:@-]{0,191})?)$/u
+/** On the dispatch board an agent token may read events but not write them (it adds requests through /api/dispatch/jobs). */
+const agentPath = (env: Env, request: Request, path: string) => AGENT_PATHS.test(path) && !(dispatchBoard(env) && EVENT_WRITE_PATH.test(path) && request.method !== 'GET' && request.method !== 'HEAD')
 
 // The hub gate. When the hub is required, nothing but health and the signed CRM sync API answers without a
 // valid hub session (department agents may use their bearer token on the events API only).
 async function gate(request: Request, env: Env): Promise<Response | Principal> {
   const url = new URL(request.url)
   if (!hubConfigured(env)) return error('hub sign-in is not configured', 503)
-  if (bearerToken(request) && AGENT_PATHS.test(url.pathname)) { const agent = await resolvePrincipal(request, env); return agent ?? error(t(locale(env), 'authRequired'), 401) }
+  if (bearerToken(request) && agentPath(env, request, url.pathname)) { const agent = await resolvePrincipal(request, env); return agent ?? error(t(locale(env), 'authRequired'), 401) }
   const hub = await hubIdentity(request, env)
   if (hub.status === 'ok') return principalFromHub(env, hub)
   if (hub.status === 'denied') return url.pathname.startsWith('/api/') ? json({ error: t(locale(env), 'forbidden'), hub: hubFixUrl(env, hub.reason) ?? hubHome(env) }, 403) : hubDeniedPage(env, hub.reason)
