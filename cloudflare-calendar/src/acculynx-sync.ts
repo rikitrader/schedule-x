@@ -4,8 +4,10 @@
 // CRM outbox row, which the every-minute drain delivers 25 at a time, so a big backfill never bursts the CRM.
 import { Temporal } from 'temporal-polyfill'
 import type { Env } from './tenant'
-import { employeeWorkspace, timezone } from './tenant'
+import { employeeWorkspace, serviceName, timezone } from './tenant'
 import { sha256 } from './util'
+import { approvalOn, gate, isProduction, lastDateOf, spanSchedule, type Outcome, type Schedule } from './dispatch/approval'
+import { guessService } from './dispatch/rules'
 
 const ALX = 'https://api.acculynx.com/api/v2'
 /** 06:00, 12:00 and 17:00 Pacific in winter (UTC-8); an hour later in summer. */
@@ -28,7 +30,7 @@ export type SyncedEvent = { title: string; start: string; end: string; isAllDay:
 export type OutboxFn = (env: Env, workspaceId: string, eventId: string, eventType: string, payload: unknown, now: string) => D1PreparedStatement
 type Window = { from: Temporal.PlainDate; to: Temporal.PlainDate }
 /** A mapping row joined to its event as the board has it now (event fields are null when the event is gone). */
-type MappingRow = { appointment_id: string; event_id: string; start_date: string; fingerprint: string; revision: number | null; synced_at?: string; updated_at?: string | null; title?: string | null; start_at?: string | null; end_at?: string | null; location?: string | null; department_key?: string | null }
+type MappingRow = { appointment_id: string; event_id: string; start_date: string; fingerprint: string; revision: number | null; synced_at?: string; updated_at?: string | null; title?: string | null; start_at?: string | null; end_at?: string | null; location?: string | null; department_key?: string | null; description?: string | null; own_service?: string | null; own_acculynx_job_id?: string | null }
 /** A person (dispatcher, CRM) changed the event after the sync last wrote it: the sync must not overwrite it. */
 export const editedSinceSync = (row: MappingRow) => row.revision !== null && Boolean(row.updated_at && row.synced_at && row.updated_at > row.synced_at)
 const boardCopy = (row: MappingRow) => ({ title: row.title ?? '', start: row.start_at ?? '', end: row.end_at ?? '', location: row.location ?? '' })
@@ -134,12 +136,14 @@ export async function runAccuLynxSync(env: Env, outbox: OutboxFn, nowDate = new 
   }
   try {
     const appointments = await fetchAppointments(env, windows)
-    const mapping = (await env.CALENDAR_DB.prepare('SELECT m.appointment_id, m.event_id, m.start_date, m.fingerprint, m.synced_at, e.revision, e.updated_at, e.title, e.start_at, e.end_at, e.location, e.department_key FROM acculynx_appointments m LEFT JOIN calendar_events e ON e.workspace_id=? AND e.id=m.event_id').bind(workspaceId).all<MappingRow>()).results
+    const mapping = (await env.CALENDAR_DB.prepare('SELECT m.appointment_id, m.event_id, m.start_date, m.fingerprint, m.synced_at, e.revision, e.updated_at, e.title, e.start_at, e.end_at, e.location, e.department_key, e.description, d.service AS own_service, d.acculynx_job_id AS own_acculynx_job_id FROM acculynx_appointments m LEFT JOIN calendar_events e ON e.workspace_id=? AND e.id=m.event_id LEFT JOIN dispatch_jobs d ON d.workspace_id=e.workspace_id AND d.id=e.id AND d.is_request=0').bind(workspaceId).all<MappingRow>()).results
     const plan = await planChanges(appointments, mapping, windows, tz, departmentMap(env))
     // Safety: an AccuLynx outage that returns empty pages must not wipe the calendar.
     const candidates = mapping.filter((row) => inWindows(row.start_date, windows)).length
     const removals = plan.deletes.length + plan.conflicts.filter((c) => c.kind === 'delete').length
     const deletesBlocked = removals > 20 && removals > candidates / 2
+    // Approval gate: production appointments from today on become Work Orders requests instead of board writes.
+    const approval = approvalOn(env) ? await holdProduction(env, plan, deletesBlocked, today.toString(), tz, now) : null
     const statements: D1PreparedStatement[] = []
     // Every sync change is audited with the board copy before and AccuLynx's after; writes after the first run only if it ran.
     const audit = (action: string, department: string, target: string, detail: unknown, when?: { sql: string; values: unknown[] }) => env.CALENDAR_DB.prepare(`INSERT INTO calendar_audit_log (id, actor, action, department_key, target, detail_json, created_at) SELECT ?,?,?,?,?,?,? WHERE ${when?.sql ?? '1=1'}`)
@@ -185,7 +189,7 @@ export async function runAccuLynxSync(env: Env, outbox: OutboxFn, nowDate = new 
       statements.push(env.CALENDAR_DB.prepare('DELETE FROM acculynx_appointments WHERE appointment_id=?').bind(d.appointment_id))
     }
     for (let i = 0; i < statements.length; i += 60) await env.CALENDAR_DB.batch(statements.slice(i, i + 60))
-    const result = { ok: true, ranAt: now, windows: windows.length, fetched: appointments.size, created: plan.creates.length, updated: plan.updates.length, deleted: deletesBlocked ? 0 : plan.deletes.length, conflicts: plan.conflicts.length, deletesBlocked, backfillCursor: nextCursor.toString() }
+    const result = { ok: true, ranAt: now, windows: windows.length, fetched: appointments.size, created: plan.creates.length, updated: plan.updates.length, deleted: deletesBlocked ? 0 : plan.deletes.length, conflicts: plan.conflicts.length, deletesBlocked, backfillCursor: nextCursor.toString(), ...(approval ?? {}) }
     await env.CALENDAR_DB.batch([writeState(env, 'backfill_cursor', nextCursor.toString(), now), writeState(env, 'last_result', JSON.stringify(result), now)])
     console.log(JSON.stringify({ msg: 'acculynx_sync', ...result }))
     return result
@@ -195,6 +199,71 @@ export async function runAccuLynxSync(env: Env, outbox: OutboxFn, nowDate = new 
     console.error(JSON.stringify({ msg: 'acculynx_sync_failed', ...result }))
     return result
   }
+}
+
+// ---- Approval gate (dispatch/approval.ts) ----
+/** Work Orders calls per run; the rest wait for the next run (nothing is written for them, so they come back). */
+const MAX_REQUESTS_PER_RUN = 40
+type Plan = Awaited<ReturnType<typeof planChanges>>
+const crewOf = (description: string) => description.match(/(?:^|\n)Calendar: (.*?) · /u)?.[1] ?? ''
+const productionEvent = (e: Pick<SyncedEvent, 'departmentKey' | 'title' | 'description'>) => isProduction({ departmentKey: e.departmentKey, service: guessService(`${e.title}\n${e.description}`), details: e.description })
+
+/**
+ * Takes production creates, updates and deletes of appointments dated today or later out of the plan and asks Work
+ * Orders instead. One request per AccuLynx version: the source reference is the appointment id plus the content
+ * fingerprint, and acculynx_requests remembers the answer, so a version seen again (next run, duplicate delivery) is
+ * never requested twice. A call Work Orders did not answer is stored as 'failed' and asked again next run.
+ * Past appointments (history and backfill) and non-production ones sync as before.
+ */
+export async function holdProduction(env: Env, plan: Plan, deletesBlocked: boolean, today: string, tz: string, now: string) {
+  const requester = { email: `acculynx-sync@${serviceName(env)}.internal`, name: 'AccuLynx sync' }
+  const tally = { held: 0, deferred: 0, requestFailures: 0 }; let calls = 0
+  const known = (ref: string) => env.CALENDAR_DB.prepare('SELECT status, event_id FROM acculynx_requests WHERE source_ref=?').bind(ref).first<{ status: string; event_id: string }>()
+  const record = (ref: string, appointmentId: string, fingerprint: string, eventId: string, outcome: Outcome) => env.CALENDAR_DB.prepare(`INSERT INTO acculynx_requests (source_ref,appointment_id,fingerprint,event_id,request_id,status,attempts,last_error,updated_at) VALUES (?,?,?,?,?,?,1,?,?)
+    ON CONFLICT(source_ref) DO UPDATE SET status=excluded.status,request_id=COALESCE(excluded.request_id,acculynx_requests.request_id),attempts=acculynx_requests.attempts+1,last_error=excluded.last_error,updated_at=excluded.updated_at`)
+    .bind(ref, appointmentId, fingerprint, eventId, outcome.kind === 'pending' ? outcome.requestId : null, outcome.kind === 'pending' ? 'waiting' : outcome.kind === 'refused' ? 'refused' : outcome.kind === 'apply' ? 'applied' : 'failed', 'message' in outcome ? outcome.message.slice(0, 300) : null, now).run()
+  /** true = write it now (not production, or Work Orders said apply); false = it waits (or was refused, or will be asked again). */
+  async function ask(ref: string, appointmentId: string, fingerprint: string, eventId: string, existing: boolean, kind: 'book' | 'move' | 'cancel', schedule: Schedule, original: Schedule | null, e: Pick<SyncedEvent, 'title' | 'departmentKey' | 'description'>, event: SyncedEvent | null, acculynxId: string | null) {
+    const prior = await known(ref)
+    if (prior && prior.status !== 'failed') { if (prior.status !== 'applied') tally.held += 1; return prior.status === 'applied' } // applied before but planned again = the write did not land
+    if (calls >= MAX_REQUESTS_PER_RUN) { tally.deferred += 1; return false }
+    calls += 1
+    const crew = crewOf(e.description); const service = guessService(`${e.title}\n${e.description}`)
+    const outcome = await gate(env, {
+      source: 'acculynx', sourceRef: ref, requester, kind, eventId: existing ? eventId : null, plannedId: eventId, schedule, crew, service, original: original ? { ...original, crew } : null, reason: 'AccuLynx sync', acculynxId,
+      proposal: { view: { title: e.title, departmentKey: e.departmentKey, date: schedule.date, lastDate: lastDateOf(schedule), allDay: schedule.time === null, time: schedule.time ?? 0, minutes: schedule.minutes, assignee: crew, service }, ...(event ? { sync: { appointmentId, fingerprint, sourceRef: ref, event } } : {}) },
+    }, now)
+    await record(ref, appointmentId, fingerprint, eventId, outcome)
+    if (outcome.kind === 'apply') return true
+    if (outcome.kind === 'unreachable') tally.requestFailures += 1; else tally.held += 1
+    return false
+  }
+  const creates: Plan['creates'] = []
+  for (const c of plan.creates) {
+    if (c.event.start.slice(0, 10) < today || !productionEvent(c.event)) { creates.push(c); continue }
+    const ref = `acculynx:${c.appointmentId}:${c.fingerprint}`; const eventId = c.eventId ?? (await known(ref))?.event_id ?? crypto.randomUUID()
+    if (await ask(ref, c.appointmentId, c.fingerprint, eventId, false, 'book', spanSchedule(c.event.start, c.event.end, tz), null, c.event, c.event, null)) creates.push({ ...c, eventId })
+  }
+  const updates: Plan['updates'] = []
+  for (const u of plan.updates) {
+    const old = { departmentKey: u.row.department_key ?? 'general', title: u.row.title ?? '', description: u.row.description ?? '' }
+    const oldProduction = isProduction({ departmentKey: old.departmentKey, service: u.row.own_service ?? guessService(`${old.title}\n${old.description}`), acculynxJobId: u.row.own_acculynx_job_id, details: old.description })
+    const future = u.event.start.slice(0, 10) >= today || (u.row.start_at ?? '').slice(0, 10) >= today
+    if (!future || !(oldProduction || productionEvent(u.event))) { updates.push(u); continue }
+    const original = u.row.start_at && u.row.end_at ? spanSchedule(u.row.start_at, u.row.end_at, tz) : null
+    if (await ask(`acculynx:${u.appointmentId}:${u.fingerprint}`, u.appointmentId, u.fingerprint, u.eventId, true, 'move', spanSchedule(u.event.start, u.event.end, tz), original, u.event, u.event, u.row.own_acculynx_job_id ?? null)) updates.push(u)
+  }
+  const deletes: Plan['deletes'] = []
+  if (!deletesBlocked) for (const d of plan.deletes) {
+    const old = { departmentKey: d.department_key ?? 'general', title: d.title ?? '', description: d.description ?? '' }
+    const production = d.revision !== null && d.start_date >= today && isProduction({ departmentKey: old.departmentKey, service: d.own_service ?? guessService(`${old.title}\n${old.description}`), acculynxJobId: d.own_acculynx_job_id, details: old.description })
+    if (!production || !d.start_at || !d.end_at) { deletes.push(d); continue }
+    // A cancel is never held: Work Orders logs it and the delete goes ahead; unanswered, it waits for the next run.
+    const schedule = spanSchedule(d.start_at, d.end_at, tz)
+    if (await ask(`acculynx:${d.appointment_id}:delete:${d.revision}`, d.appointment_id, `delete:${d.revision}`, d.event_id, true, 'cancel', schedule, schedule, old, null, d.own_acculynx_job_id ?? null)) deletes.push(d)
+  }
+  plan.creates = creates; plan.updates = updates; if (!deletesBlocked) plan.deletes = deletes
+  return tally
 }
 
 export async function syncStatus(env: Env) {

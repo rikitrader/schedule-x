@@ -34,6 +34,7 @@ export function jobDialog(ctx: DialogContext, job: Job | null, prefill: Prefill 
   const root = openPanel(!job ? (prefill.date === '' ? 'New request' : 'New job') : prefill.date ? 'Review proposed slot' : job.request ? 'Request details' : 'Job details', `
     ${job ? `<div class="quick">${phone ? `<a class="button" href="tel:${phone}">Call</a>` : ''}${job.location ? `<a class="button" target="_blank" rel="noopener" href="https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(job.location)}">${icon('pin')} Directions</a>` : ''}${chat ? `<a class="button" target="_blank" rel="noopener" href="${esc(chat)}">Open chat</a>` : ''}${next ? `<button type="button" class="primary" id="next-step">${next.label}</button>` : ''}</div>` : ''}
     ${prefill.hint ? `<p class="hint">${esc(prefill.hint)}</p>` : ''}
+    ${job?.pending?.length ? job.pending.map((p) => `<p class="hint pending-hint"><b>Pending approval ${esc(p.label)}</b>: ${p.kind === 'cancel' ? 'cancel' : `${esc(shortDate(p.date))}${p.allDay ? ', all day' : `, ${clock(p.time)}`}${p.assignee ? `, ${esc(p.assignee)}` : ''}`}. Asked by ${esc(p.requester)}: ${esc(p.reason)}. The schedule below stays as it is until Work Orders approves.</p>`).join('') : ''}
     <form id="job-form" novalidate><fieldset${edit ? '' : ' disabled'}>
       <label>Job or customer<input name="title" maxlength="200" autocomplete="off" value="${esc(value.title)}"></label>
       <label>City or address<input name="location" maxlength="300" autocomplete="off" value="${esc(value.location)}"></label>
@@ -55,11 +56,19 @@ export function jobDialog(ctx: DialogContext, job: Job | null, prefill: Prefill 
   const form = root.querySelector<HTMLFormElement>('#job-form')!; const field = <T extends HTMLInputElement>(name: string) => form.elements.namedItem(name) as T
   const started = { date: value.date, time: field('time').value, minutes: field('minutes').value }
   const on = (selector: string, run: () => unknown) => root.querySelector(selector)?.addEventListener('click', run)
+  // The version this dialog last saw; its own closeout and next-step saves move it forward.
+  let version = job?.version
 
   async function send(method: string, path: string, body: unknown, message: string) {
     panelError(''); const buttons = [...root.querySelectorAll<HTMLButtonElement>('button')]; buttons.forEach((button) => { button.disabled = true })
-    try { const saved = await api<{ job: Job } | undefined>(`/api/dispatch${path}`, method, body); toast(message); return { job: saved?.job ?? null } }
-    catch (caught) { if (caught instanceof ApiError && caught.duplicate) offerDuplicate(caught); else if (caught instanceof ApiError && caught.offDay && method !== 'DELETE') offerOffDay(caught, method, path, body, message); else panelError((caught as Error).message); return null }
+    try {
+      const saved = await api<{ job: Job | null; pending?: { label: string; message: string } } | undefined>(`/api/dispatch${path}`, method, body)
+      // Production change: Work Orders holds it for approval; the board keeps the current schedule meanwhile.
+      if (saved?.pending) { toast(saved.pending.message || `Sent for approval as ${saved.pending.label}.`); return { job: null } }
+      if (job && saved?.job?.id === job.id && saved.job.version) version = saved.job.version
+      toast(message); return { job: saved?.job ?? null }
+    }
+    catch (caught) { if (caught instanceof ApiError && caught.duplicate) offerDuplicate(caught); else if (caught instanceof ApiError && caught.needsReason) offerReason(caught, method, path, body, message); else if (caught instanceof ApiError && caught.offDay && method !== 'DELETE') offerOffDay(caught, method, path, body, message); else panelError((caught as Error).message); return null }
     finally { buttons.forEach((button) => { button.disabled = false }) }
   }
   function offerDuplicate(found: ApiError) {
@@ -72,6 +81,16 @@ export function jobDialog(ctx: DialogContext, job: Job | null, prefill: Prefill 
     const input = box.querySelector('input')!; input.focus()
     box.querySelector('button')!.onclick = async () => { const reason = input.value.trim(); if (reason.length < 3) return input.focus(); const result = await send(method, path, { ...(body as Record<string, unknown>), offDay: { reason } }, message); if (result) { closePanel(); ctx.onSaved(result.job) } }
   }
+  // A production schedule change needs a reason for the approver in Work Orders.
+  function offerReason(found: ApiError, method: string, path: string, body: unknown, message: string) {
+    panelError(found.message); const box = document.createElement('span'); box.className = 'choice'; box.innerHTML = '<input type="text" maxlength="300" placeholder="Why (e.g. material late, customer asked)" aria-label="Reason for this change"><button type="button">Send with this reason</button>'; document.getElementById('modal-error')!.insertAdjacentElement('beforeend', box)
+    const input = box.querySelector('input')!; input.focus()
+    box.querySelector('button')!.onclick = async () => {
+      const reason = input.value.trim(); if (reason.length < 3) return input.focus()
+      const result = method === 'DELETE' ? await send(method, `${path}${path.includes('?') ? '&' : '?'}reason=${encodeURIComponent(reason)}`, body, message) : await send(method, path, { ...(body as Record<string, unknown>), reason }, message)
+      if (result) { closePanel(); ctx.onSaved(result.job) }
+    }
+  }
   async function submit(allowDuplicate = false) {
     const date = field('date').value; const time = fromTime(field('time').value); const length = Number(field('minutes').value)
     const body: Record<string, unknown> = { title: field('title').value.trim(), location: field('location').value, service: field('service').value, assignee: field('assignee').value, status: field('status').value, departmentKey: field('departmentKey').value, urgent: field('urgent').checked, notes: field('notes').value }
@@ -83,6 +102,7 @@ export function jobDialog(ctx: DialogContext, job: Job | null, prefill: Prefill 
       body.timing = { date, time, minutes: length }
     }
     if (allowDuplicate) body.allowDuplicate = true
+    if (version) body.baseVersion = version // refused (409) if someone saved this job since it was opened
     const result = await send(job ? 'PUT' : 'POST', job ? `/jobs/${encodeURIComponent(job.id)}` : '/jobs', body, job ? 'Saved.' : date ? 'Job added.' : 'Request added.')
     if (result) { closePanel(); ctx.onSaved(result.job) }
   }
@@ -105,6 +125,6 @@ export function jobDialog(ctx: DialogContext, job: Job | null, prefill: Prefill 
   })
   on('#delete', async () => {
     const button = root.querySelector<HTMLButtonElement>('#delete')!; if (button.dataset.sure !== 'yes') { button.dataset.sure = 'yes'; button.textContent = 'Delete for good?'; return }
-    if (await send('DELETE', `/jobs/${encodeURIComponent(job!.id)}`, undefined, 'Deleted.')) { closePanel(); ctx.onSaved(null) }
+    if (await send('DELETE', `/jobs/${encodeURIComponent(job!.id)}${version ? `?version=${encodeURIComponent(version)}` : ''}`, undefined, 'Deleted.')) { closePanel(); ctx.onSaved(null) }
   })
 }

@@ -5,7 +5,7 @@ export type Department = { key: string; name: string; role: Role }
 export type Session = { hubUrl: string; user: { name: string; admin: boolean }; departments: Department[] }
 export type Draft = { title: string; location: string; service: Job['service']; urgent: boolean; notes: string; missing: string[] }
 
-export class ApiError extends Error { constructor(message: string, readonly status: number, readonly duplicate?: string, readonly offDay?: string) { super(message) } }
+export class ApiError extends Error { constructor(message: string, readonly status: number, readonly duplicate?: string, readonly offDay?: string, readonly needsReason?: boolean) { super(message) } }
 
 export async function api<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
   let response: Response
@@ -14,8 +14,8 @@ export async function api<T>(path: string, method = 'GET', body?: unknown): Prom
   // A signed-out GET answers with a redirect to the hub.
   if (response.type === 'opaqueredirect' || response.status === 401) throw new ApiError('You have been signed out.', 401)
   if (response.status === 204) return undefined as T
-  const data = await response.json().catch(() => ({})) as { error?: string; duplicate?: string; offDay?: string }
-  if (!response.ok) throw new ApiError(data.error || 'Something went wrong. Try again.', response.status, data.duplicate, data.offDay)
+  const data = await response.json().catch(() => ({})) as { error?: string; duplicate?: string; offDay?: string; needsReason?: boolean }
+  if (!response.ok) throw new ApiError(data.error || 'Something went wrong. Try again.', response.status, data.duplicate, data.offDay, data.needsReason === true)
   return data as T
 }
 

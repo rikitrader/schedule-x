@@ -5,6 +5,7 @@ import { roleAtLeast, type Principal } from '../auth'
 import { audit, requestedDepartment, type EventDeps } from '../departments'
 import { brandName, employeeWorkspace, timezone, type Env } from '../tenant'
 import { ClientError, error, json } from '../util'
+import { approvalOn, crLabel, fnv, gate, isProduction, logStatement, openProposals, scheduleOf, type GateSource, type Schedule } from './approval'
 import { draftFromMessage } from './intake'
 import { ACCULYNX_JOB_ID, checkMaterial, needsMaterialCheck, type MaterialCheck } from './material'
 import { CLOSEOUT, SERVICES, STATUSES, assigneeKey, cleanAssignee, clock, nameKey, nextOpening, redactMoney, shortDate, streetKey, type Busy, type Closeout, type Job, type Opening, type Service, type Status } from './rules'
@@ -18,7 +19,7 @@ const DATE = /^\d{4}-\d{2}-\d{2}$/u
 const CHANGED = 'Someone else just changed this job. Close it, open it again and redo your change.'
 
 type Timing = { date: string; time: number; minutes: number }
-type Input = { title?: string; location?: string; service?: Service; assignee?: string; status?: Status; notes?: string; urgent?: boolean; minutes?: number; departmentKey?: string; closeout?: Record<string, unknown>; timing?: Timing | null; acculynxJobId?: string | null; offDay?: string }
+type Input = { title?: string; location?: string; service?: Service; assignee?: string; status?: Status; notes?: string; urgent?: boolean; minutes?: number; departmentKey?: string; closeout?: Record<string, unknown>; timing?: Timing | null; acculynxJobId?: string | null; offDay?: string; reason?: string; baseVersion?: string; source: GateSource }
 
 function text(body: Record<string, unknown>, key: string, label: string, max: number) {
   const value = body[key]; if (value === undefined) return undefined
@@ -57,7 +58,11 @@ function parseInput(env: Env, value: unknown): Input {
     offDay = reason.trim()
   }
   const assignee = text(body, 'assignee', 'Assigned to', 120)
+  // Approval gate: why a production change is wanted (Work Orders needs 3+ characters), and the version the editor saw.
+  const reason = text(body, 'reason', 'Reason', 300)
+  const baseVersion = typeof body.baseVersion === 'string' ? body.baseVersion.slice(0, 64) : undefined
   return {
+    reason, baseVersion, source: body.source === 'bulk' ? 'bulk' : 'board',
     title, timing, acculynxJobId, offDay, location: text(body, 'location', 'City or address', 300), service: oneOf(body, 'service', 'service', SERVICES), status: oneOf(body, 'status', 'status', STATUSES), assignee: assignee === undefined ? undefined : cleanAssignee(assignee), notes: text(body, 'notes', 'Field notes', 4000),
     urgent: typeof body.urgent === 'boolean' ? body.urgent : undefined, minutes: body.minutes === undefined ? undefined : wholeMinutes(body.minutes), departmentKey: body.departmentKey === undefined ? undefined : requestedDepartment(env, body),
     closeout: body.closeout && typeof body.closeout === 'object' ? body.closeout as Record<string, unknown> : undefined,
@@ -98,12 +103,47 @@ async function readJob(env: Env, id: string): Promise<Job> {
   throw new Error('dispatch_job_missing')
 }
 
+// ---- Approval gate (dispatch/approval.ts): production schedule changes wait for Work Orders. ----
+
+const CHANGE_KEYS = ['title', 'location', 'notes', 'urgent', 'status', 'departmentKey', 'acculynxJobId', 'closeout'] as const
+const production = (before: Job | null, job: store.Saved, description: string) => Boolean(before && isProduction(before)) || isProduction({ departmentKey: job.departmentKey, service: job.service, acculynxJobId: job.acculynxJobId, details: description })
+const span = (schedule: Schedule) => ({ date: schedule.date, lastDate: schedule.time === null ? addDaysIso(schedule.date, schedule.days - 1) : schedule.date, allDay: schedule.time === null, time: schedule.time ?? 0, minutes: schedule.minutes })
+const addDaysIso = (date: string, days: number) => Temporal.PlainDate.from(date).add({ days }).toString()
+const scheduleText = (schedule: Schedule) => `${shortDate(schedule.date)}${schedule.time === null ? `, all day${schedule.days > 1 ? ` (${schedule.days} days)` : ''}` : `, ${clock(schedule.time)}`}`
+
+type HoldInput = { kind: 'book' | 'move' | 'cancel'; before: Job | null; job: store.Saved; schedule: Schedule; source: GateSource; reason?: string; eventId: string | null; gates: string[] }
+/** null = Work Orders logged it and it may be written now (a cancel); otherwise the answer to send back. Nothing is written here but the log and the proposal. */
+async function hold(env: Env, principal: Principal, h: HoldInput, now: string): Promise<Response | null> {
+  const requester = { email: principal.email, name: principal.name }; const who = `${principal.name} <${principal.email}>`
+  const assignee = h.job.assignee ?? h.before?.assignee ?? ''; const service = h.job.service ?? h.before?.service ?? 'Installation'
+  const original = h.before && !h.before.request ? { ...scheduleOf(h.before), crew: h.before.assignee } : null
+  const reason = h.reason ?? ''
+  if (reason.length < 3) {
+    await logStatement(env, { source: h.source, kind: h.kind, eventId: h.eventId ?? h.job.id, requester: who, original, proposed: { ...h.schedule, crew: assignee, service }, result: 'missing_reason' }, now).run()
+    return json({ error: `This is a production job, so ${h.kind === 'cancel' ? 'canceling it is logged in Work Orders' : 'the change goes to Work Orders for approval'}. Say in a few words why.`, needsReason: true }, 409)
+  }
+  const changed = h.before ? CHANGE_KEYS.filter((key) => JSON.stringify(h.job[key] ?? null) !== JSON.stringify((h.before as Record<string, unknown>)[key] ?? null)) : [...CHANGE_KEYS]
+  const view = { title: h.job.title, departmentKey: h.job.departmentKey, ...span(h.schedule), assignee, service }
+  const what = fnv(JSON.stringify([h.kind, h.schedule, assignee, service, h.job.title, h.job.location, h.job.departmentKey, h.job.status]))
+  const sourceRef = h.eventId ? `${h.source}:${h.eventId}:${h.before?.version ?? ''}:${what}` : `${h.source}:new:${fnv(principal.email)}:${h.before?.id ?? ''}:${what}`
+  const outcome = await gate(env, { source: h.source, sourceRef, requester, kind: h.kind, eventId: h.eventId, plannedId: h.job.id, schedule: h.schedule, crew: assignee, service, original, reason, acculynxId: h.job.acculynxJobId ?? null, proposal: { view, job: h.job, changed, fromRequest: Boolean(h.before?.request), gates: h.gates } }, now)
+  if (outcome.kind === 'apply') return null
+  if (outcome.kind === 'pending') {
+    const label = crLabel(outcome.requestId)
+    await audit(env, principal, 'job.pending', h.job.departmentKey, h.job.id, { title: h.job.title, changes: [`Sent for approval (${label}): ${h.kind === 'book' ? 'book' : 'move to'} ${scheduleText(h.schedule)}${assignee ? `, ${assignee}` : ''}`, `Reason: ${reason}`] })
+    return json({ pending: { requestId: outcome.requestId, label, message: outcome.message || `Sent for approval as ${label}. The board keeps the current schedule until it is approved.` }, job: h.before && !h.before.request ? h.before : null }, 202)
+  }
+  return json({ error: outcome.message, ...(outcome.kind === 'refused' ? { refused: true } : {}) }, outcome.kind === 'refused' ? 409 : 503)
+}
+
 async function save(request: Request, env: Env, ctx: ExecutionContext, principal: Principal, deps: EventDeps, id: string | null) {
   const body = await deps.readJson(request); const input = parseInput(env, body); const now = new Date().toISOString(); const workspaceId = employeeWorkspace(env)
   const row = id ? await store.findScheduled(env, id) : null; const waiting = id && !row ? await store.findRequest(env, id) : null
   const from = row?.department_key ?? waiting?.department_key
   if (id && (!from || !principal.roles.has(from))) return error('Job not found.', 404)
   const before = row ? store.jobFromRow(row, timezone(env)) : waiting ? store.jobFromRequest(waiting) : null
+  // Someone saved this job after the editor opened it: refuse rather than overwrite their change.
+  if (before && input.baseVersion !== undefined && input.baseVersion !== before.version) return error(CHANGED, 409)
   if (!before && (!input.title || input.timing === undefined)) throw new ClientError('Add the job or customer name and a date, or leave the date blank for a request.')
   const departmentKey = input.departmentKey ?? from ?? requestedDepartment(env, body)
   if (!roleAtLeast(principal.roles.get(departmentKey), 'operator') || (from && !roleAtLeast(principal.roles.get(from), 'operator'))) return error('You can look at this department but not change it.', 403)
@@ -129,8 +169,12 @@ async function save(request: Request, env: Env, ctx: ExecutionContext, principal
   if (!id) await deps.ensureWorkspace(env, workspaceId, brandName(env), 'crm')
 
   let ok: boolean; const gates: string[] = []
-  if (toRequest) ok = await store.saveRequest(env, job, now, row ?? undefined)
-  else {
+  const gated = approvalOn(env) && production(before, job, row?.description ?? '')
+  if (toRequest) {
+    // Taking a production job off the schedule frees its crew: a cancel, logged in Work Orders, then applied.
+    if (gated && row && before!.status !== 'Canceled') { const held = await hold(env, principal, { kind: 'cancel', before, job, schedule: scheduleOf(before!), source: input.source, reason: input.reason, eventId: row.id, gates }, now); if (held) return held }
+    ok = await store.saveRequest(env, job, now, row ?? undefined)
+  } else {
     const picked = timing ? store.slotFor(env, timing.date, timing.time, timing.minutes) : null
     const slot = picked && row && !before!.allDay && picked.startTs === row.start_ts && picked.endTs === row.end_ts ? null : picked
     // A new date (or a restored job) on a weekend or federal holiday needs a reason; so does the material for an install or repair.
@@ -145,6 +189,16 @@ async function save(request: Request, env: Env, ctx: ExecutionContext, principal
     // Old back-to-back bookings stay editable: only a new time, a new person or a restored job has to find room.
     const needsRoom = status !== 'Canceled' && (slot !== null || assignee !== before?.assignee || before?.status === 'Canceled')
     const free = store.slotFree(env, jobId, assignee, needsRoom ? held : null)
+    if (gated) {
+      const kind = status === 'Canceled' ? (row && before!.status !== 'Canceled' ? 'cancel' : null) : !row || before!.status === 'Canceled' ? 'book' : 'move'
+      const moves = kind === 'move' && (slot !== null || assigneeKey(assignee) !== assigneeKey(before!.assignee) || (job.service ?? before!.service) !== before!.service || departmentKey !== before!.departmentKey)
+      if (kind === 'cancel' || kind === 'book' || moves) {
+        // A crew clash is answered now; Work Orders only sees changes that could be applied.
+        if (kind !== 'cancel' && needsRoom && held && assignee) { const clash = await store.clashMessage(env, jobId, assignee, held, (key) => principal.roles.has(key)); if (clash) return error(clash, 409) }
+        const schedule = timing && kind !== 'cancel' ? { date: timing.date, days: 1, time: timing.time, minutes: timing.minutes } : scheduleOf(before!)
+        const answer = await hold(env, principal, { kind: kind!, before, job, schedule, source: input.source, reason: input.reason, eventId: row?.id ?? null, gates }, now); if (answer) return answer
+      }
+    }
     ok = row ? await store.updateEvent(env, row, job, slot, free, now) : await store.createEvent(env, job, slot!, free, now)
     if (!ok && needsRoom && held && assignee) { const clash = await store.clashMessage(env, jobId, assignee, held, (key) => principal.roles.has(key)); if (clash) return error(clash, 409) }
   }
@@ -155,12 +209,19 @@ async function save(request: Request, env: Env, ctx: ExecutionContext, principal
   ctx.waitUntil(deps.drainWebhookOutbox(env)); return json({ job: after }, id ? 200 : 201)
 }
 
-async function remove(env: Env, ctx: ExecutionContext, principal: Principal, deps: EventDeps, id: string) {
+async function remove(url: URL, env: Env, ctx: ExecutionContext, principal: Principal, deps: EventDeps, id: string) {
   const row = await store.findScheduled(env, id); const waiting = row ? null : await store.findRequest(env, id); const department = row?.department_key ?? waiting?.department_key
   if (!department || !principal.roles.has(department)) return error('Job not found.', 404)
   if (!roleAtLeast(principal.roles.get(department), 'operator')) return error('You can look at this department but not change it.', 403)
   if (row && store.isAccuLynx(row.description)) return error('This job comes from AccuLynx and would come back. Set it to Canceled instead.', 409)
   if (id.startsWith('mail-')) return error('This day was booked by email. Set it to Canceled, or email calendar@ to cancel the whole booking.', 409)
+  const before = row ? store.jobFromRow(row, timezone(env)) : store.jobFromRequest(waiting!)
+  const version = url.searchParams.get('version'); if (version !== null && version !== before.version) return error(CHANGED, 409)
+  // Deleting a booked production job is a cancel: logged in Work Orders first, then applied (never held).
+  if (row && approvalOn(env) && before.status !== 'Canceled' && isProduction(before)) {
+    const reason = (url.searchParams.get('reason') ?? '').trim().slice(0, 300); const saved: store.Saved = { id, departmentKey: row.department_key, title: row.title, location: row.location, description: row.description, notes: before.notes, service: before.service, assignee: row.assignee, status: 'Canceled', urgent: before.urgent, closeout: before.closeout, minutes: before.minutes, acculynxJobId: row.acculynx_job_id }
+    const held = await hold(env, principal, { kind: 'cancel', before, job: saved, schedule: scheduleOf(before), source: 'board', reason, eventId: id, gates: [] }, new Date().toISOString()); if (held) return held
+  }
   await store.removeJob(env, id, row, new Date().toISOString())
   await audit(env, principal, 'job.deleted', department, id, { title: row?.title ?? waiting!.title, changes: ['Deleted'] })
   ctx.waitUntil(deps.drainWebhookOutbox(env)); return new Response(null, { status: 204 })
@@ -184,7 +245,10 @@ async function board(url: URL, env: Env, principal: Principal) {
     job.opening = nextOpening(await busy.get(key)!, job.minutes, now, tz)
   }
   const shown = forViewer(principal)
-  return json({ jobs: rows.map((row) => shown(store.jobFromRow(row, tz))), requests: requests.map(shown), crews })
+  // Proposals waiting in Work Orders: a badge on the live job, and a dashed "proposed" card where it would go.
+  const pending = approvalOn(env) ? (await openProposals(env, (key) => principal.roles.has(key))).map((view) => (principal.roles.get(view.departmentKey) === 'viewer' ? { ...view, title: redactMoney(view.title), reason: redactMoney(view.reason) } : view)) : []
+  const withPending = (job: Job): Job => { const mine = pending.filter((view) => view.eventId === job.id); return mine.length ? { ...job, pending: mine } : job }
+  return json({ jobs: rows.map((row) => withPending(shown(store.jobFromRow(row, tz)))), requests: requests.map((job) => withPending(shown(job))), crews, ...(approvalOn(env) ? { pending } : {}) })
 }
 
 async function opening(url: URL, env: Env) {
@@ -230,6 +294,6 @@ export async function handleDispatchApi(request: Request, env: Env, ctx: Executi
   if (path === '/draft' && method === 'POST') return draft(request, env, principal, deps)
   const id = path.match(/^\/jobs\/(.+)$/u)?.[1]
   if (id && ID.test(id) && method === 'PUT') return save(request, env, ctx, principal, deps, id)
-  if (id && ID.test(id) && method === 'DELETE') return remove(env, ctx, principal, deps, id)
+  if (id && ID.test(id) && method === 'DELETE') return remove(url, env, ctx, principal, deps, id)
   return error('Route not found.', 404)
 }

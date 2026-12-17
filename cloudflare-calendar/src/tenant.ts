@@ -28,7 +28,10 @@ export interface Env {
   CREW?: { catalog(): Promise<{ crews: Array<{ id: string; name: string }> }> }
   AI?: Ai
   // WCPR dispatch board: the work-orders app's material check (WorkOrdersRpc.readiness). Absent or failing = "unverified".
-  WORKORDERS?: { readiness(input: { acculynxId: string; date: string; stage: 'dispatch' | 'start' }): Promise<import('./dispatch/material').Readiness> }
+  // With SCHEDULE_APPROVAL="on" it also takes every production schedule change for approval (requestSchedule, see dispatch/approval.ts).
+  WORKORDERS?: { readiness(input: { acculynxId: string; date: string; stage: 'dispatch' | 'start' }): Promise<import('./dispatch/material').Readiness>; requestSchedule?(r: import('./dispatch/approval').ScheduleRequest): Promise<import('./dispatch/approval').ScheduleAnswer> }
+  // WCPR only: "on" (with WORKORDERS bound) holds production schedule changes for approval in Work Orders.
+  SCHEDULE_APPROVAL?: string
   // MiPolitico only: "true" retires the shared admin password and requires the hub for every page.
   HUB_REQUIRED?: string
   // "wcpr" serves the vendored West Coast Precision Roofing kit (public/brand/) on this tenant only.
