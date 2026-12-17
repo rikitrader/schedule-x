@@ -2,7 +2,7 @@ import './dispatch.css'
 import { $, ApiError, api, toast, type Role, type Session } from './client'
 import { jobDialog, type DialogContext, type Prefill } from './job-dialog'
 import { activityPanel, messagePanel, requestsPanel, systemsPanel } from './panels'
-import { SERVICES, addDays, weekday, type Job } from './rules'
+import { SERVICES, addDays, weekday, type Job, type PendingView } from './rules'
 import { UNASSIGNED, applyFilters, boardHtml, esc, legendHtml, onDay, period, plural, sideHtml, stepDay, type Mode } from './view'
 
 const timezone = document.body.dataset.timezone || 'America/Los_Angeles'
@@ -10,7 +10,7 @@ const todayIs = () => new Date().toLocaleDateString('sv-SE', { timeZone: timezon
 const phone = matchMedia('(max-width: 760px)')
 const REFRESH_MS = 60_000
 
-let session: Session; let jobs: Job[] = []; let requests: Job[] = []; let crews: string[] = []
+let session: Session; let jobs: Job[] = []; let requests: Job[] = []; let crews: string[] = []; let pending: PendingView[] = []
 // At the weekend the board opens on the coming Monday, because that is the week being planned.
 let day = weekday(todayIs()) > 4 ? addDays(todayIs(), 7 - weekday(todayIs())) : todayIs(); let mode: Mode = phone.matches ? 'Day' : 'Week'; let loading = 0
 
@@ -28,7 +28,7 @@ function render() {
   const view = period(mode, day); const filters = { text: $<HTMLInputElement>('find').value, service: $<HTMLSelectElement>('service').value, crew: $<HTMLSelectElement>('crew').value, department: $<HTMLSelectElement>('department').value }
   const matching = applyFilters(jobs, filters); const last = addDays(view.from, view.days - 1); const visible = matching.filter((job) => job.date <= last && job.lastDate >= view.from)
   const saturday = addDays(view.from, 5); const weekend = mode === 'Week' ? matching.filter((job) => onDay(job, saturday) || onDay(job, addDays(saturday, 1))).length : 0
-  $('period').textContent = view.title; const board = $('board'); board.className = `grid ${mode.toLowerCase()}`; board.innerHTML = boardHtml(mode, day, todayIs(), visible, canAdd())
+  $('period').textContent = view.title; const board = $('board'); board.className = `grid ${mode.toLowerCase()}`; board.innerHTML = boardHtml(mode, day, todayIs(), visible, canAdd(), pending)
   $('stats').textContent = `${plural(visible.length, 'job')} in view · ${visible.filter((job) => job.status === 'Confirmed').length} confirmed · ${visible.filter((job) => job.status === 'Complete').length} complete`
   $('legend').innerHTML = legendHtml(mode, saturday, weekend); $('side').innerHTML = sideHtml(requests, visible, canAdd())
   document.querySelectorAll<HTMLButtonElement>('[data-mode]').forEach((button) => button.setAttribute('aria-pressed', String(button.dataset.mode === mode)))
@@ -40,9 +40,9 @@ function notice(message: string, signIn = false) { const node = $('notice'); nod
 async function load() {
   const turn = ++loading; const view = period(mode, day)
   try {
-    const data = await api<{ jobs: Job[]; requests: Job[]; crews: string[] }>(`/api/dispatch/board?from=${view.from}&to=${view.to}`)
+    const data = await api<{ jobs: Job[]; requests: Job[]; crews: string[]; pending?: PendingView[] }>(`/api/dispatch/board?from=${view.from}&to=${view.to}`)
     if (turn !== loading) return // a newer view was asked for while this one was on its way
-    ;({ jobs, requests, crews } = data); fill('crew', 'All crews', [...crews.map((name): [string, string] => [name, name]), [UNASSIGNED, 'Unassigned']]); notice(''); render()
+    ;({ jobs, requests, crews } = data); pending = data.pending ?? []; fill('crew', 'All crews', [...crews.map((name): [string, string] => [name, name]), [UNASSIGNED, 'Unassigned']]); notice(''); render()
   } catch (caught) { if (turn === loading) notice((caught as Error).message, caught instanceof ApiError && caught.status === 401) }
 }
 function go(nextDay: string, nextMode = mode) { day = nextDay; mode = nextMode; render(); void load() }

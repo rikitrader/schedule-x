@@ -80,3 +80,6 @@ details { margin-top: 12px; border-top: 1px solid var(--wcpr-line); } summary { 
   @page { size: landscape; margin: 10mm; } body { background: #fff; } .head, aside, .filters, .step, .modes, .add, .notice, .toast, dialog, .skip { display: none !important; } main { padding: 0; max-width: none; } .layout { display: block; } .card { border: 0; } .col { min-height: 0; } .job, .chip, .key::before, .state::before { print-color-adjust: exact; -webkit-print-color-adjust: exact; } .job { break-inside: avoid; }
   .grid.week { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); }
 }
+
+/* Schedule approval: a change waiting in Work Orders. The live job keeps its place; the proposal is a dashed outline. */
+.pending-badge { display: inline-block; margin-top: 6px; padding: 1px 6px; border-radius: 99px; background: #fff3cd; color: #6b4e00; font-size: 12px; font-weight: 700; } .job.ghost { background: transparent; border: 2px dashed var(--c, #a39b92); opacity: .8; } div.job.ghost { cursor: default; } .pending-hint { border-left: 3px solid #c47a00; padding-left: 8px; }

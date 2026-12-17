@@ -3,6 +3,7 @@ import { WorkerEntrypoint } from 'cloudflare:workers'
 import { addChatRequest, type ChatRequest } from './dispatch/chat-intake'
 import { scheduleForDays, bookFromEmail, cancelFromEmail, type EmailBooking } from './dispatch/email-booking'
 import { crmDelete, crmPut, type CrmResult } from './dispatch/crm-guard'
+import { applyApprovedChange, clearPending, type ApprovedChange } from './dispatch/approved'
 import { adminPasswordLogin, adminPasswordLogout, adminPasswordSession } from './admin-password'
 import { bearerToken, principalFromHub, resolvePrincipal, type Principal } from './auth'
 import { brandAsset, WCPR_RED, wcprHead, wcprIcon, wcprLogo } from './brand'
@@ -254,6 +255,9 @@ export class DispatchRpc extends WorkerEntrypoint<Env> {
   // Read-only: every dated job in a range, for the approval summary of a calendar request (Work Orders Worker).
   scheduleForDays(from: string, to: string) { return scheduleForDays(this.env, from, to) }
   async cancelFromEmail(ref: string, by: string) { const result = await cancelFromEmail(this.env, ref, by); this.ctx.waitUntil(drainWebhookOutbox(this.env)); return result }
+  // Schedule approval (Work Orders only): an accepted calendar request is written once; a rejected one stops showing as pending.
+  async applyApprovedChange(input: ApprovedChange) { const result = await applyApprovedChange(this.env, input); if (result.ok) this.ctx.waitUntil(drainWebhookOutbox(this.env)); return result }
+  clearPending(input: { requestId: string; boardEventId?: string | null }) { return clearPending(this.env, input) }
 }
 
 export default {

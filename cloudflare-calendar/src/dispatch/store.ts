@@ -3,6 +3,7 @@ import { Temporal } from 'temporal-polyfill'
 import { toZoned } from '../event-time'
 import { employeeWorkspace, timezone, type Env } from '../tenant'
 import { ClientError } from '../util'
+import { fnv } from './approval'
 import { BUFFER_MINUTES, assigneeKey, clock, guessService, nameKey, shortDate, streetKey, type Busy, type Closeout, type Job, type Service, type Status } from './rules'
 
 export type ScheduleRow = {
@@ -21,6 +22,8 @@ export function jobFromRow(row: ScheduleRow, tz: string): Job {
     id: row.id, request: false, departmentKey: row.department_key, title: row.title, location: row.location, assignee: row.assignee, status: row.status as Status, urgent: row.urgent === 1,
     service: (row.service as Service | null) ?? guessService(`${row.title}\n${row.description}`), serviceGuessed: !row.service, closeout: JSON.parse(row.closeout_json) as Closeout,
     notes: synced ? row.notes : row.description, details: synced ? row.description : '', fromAccuLynx: synced, allDay, acculynxJobId: row.acculynx_job_id ?? null, materialCheck: row.material_check ?? null,
+    // What the editor saw: a save that carries an older version is refused (409) instead of overwriting a newer change.
+    version: fnv(JSON.stringify(row)),
   }
   if (allDay) {
     // All-day ends are exclusive: a one-day event ends on the next date.
@@ -34,7 +37,7 @@ export function jobFromRow(row: ScheduleRow, tz: string): Job {
 export const jobFromRequest = (row: RequestRow): Job => ({
   id: row.id, request: true, departmentKey: row.department_key, title: row.title, location: row.location, assignee: row.assignee ?? '', status: row.status as Status, urgent: row.urgent === 1,
   service: (row.service as Service | null) ?? 'Inspection', serviceGuessed: false, closeout: JSON.parse(row.closeout_json) as Closeout, notes: row.notes, details: '', fromAccuLynx: false,
-  allDay: false, date: '', lastDate: '', time: 540, minutes: row.minutes, createdAt: row.created_at, acculynxJobId: row.acculynx_job_id ?? null, materialCheck: row.material_check ?? null,
+  allDay: false, date: '', lastDate: '', time: 540, minutes: row.minutes, createdAt: row.created_at, acculynxJobId: row.acculynx_job_id ?? null, materialCheck: row.material_check ?? null, version: fnv(JSON.stringify(row)),
 })
 
 const marks = (values: unknown[]) => values.map(() => '?').join(',')
@@ -87,7 +90,7 @@ export async function assignees(env: Env) {
 // ---- Writing. Every save is one D1 batch (a transaction): the slot check and the write cannot be split by another dispatcher. ----
 
 export type { Condition }
-export type Slot = { start: string; end: string; startTs: number; endTs: number }
+export type Slot = { start: string; end: string; startTs: number; endTs: number; allDay?: boolean }
 export type Saved = { id: string; departmentKey: string; title: string; location: string; description: string; service: Service | null; assignee: string | null; status: Status; notes: string; urgent: boolean; closeout: Closeout; minutes: number; acculynxJobId?: string | null; materialCheck?: string | null }
 
 /** A local start time. A time the clock skips (2:30 AM on the March change) is refused, never moved to 3:30. */
@@ -96,6 +99,11 @@ export function slotFor(env: Env, date: string, time: number, minutes: number): 
   const start = Temporal.PlainDate.from(date).toZonedDateTime({ timeZone: timezone(env), plainTime: wanted }); const end = start.add({ minutes })
   if (!start.toPlainTime().equals(wanted)) throw new ClientError(`${clock(time)} does not exist on ${shortDate(date)}: the clocks jump forward an hour. Pick another start time.`)
   return { start: start.toString({ smallestUnit: 'minute' }), end: end.toString({ smallestUnit: 'minute' }), startTs: start.epochMilliseconds / 1000, endTs: end.epochMilliseconds / 1000 }
+}
+/** An all-day entry over `days` calendar days (the end date is exclusive, as on every all-day event). */
+export function allDaySlot(env: Env, date: string, days: number): Slot {
+  const first = Temporal.PlainDate.from(date); const after = first.add({ days }); const at = (d: Temporal.PlainDate) => d.toZonedDateTime({ timeZone: timezone(env) }).epochMilliseconds / 1000
+  return { start: first.toString(), end: after.toString(), startTs: at(first), endTs: at(after), allDay: true }
 }
 
 type Condition = { sql: string; values: unknown[] }
@@ -128,7 +136,7 @@ const metaStatement = (env: Env, job: Saved, isRequest: boolean, now: string, wh
 const outboxWhen = (env: Env, eventId: string, type: string, event: unknown, now: string, when: Condition) => env.CALENDAR_DB.prepare(`INSERT INTO calendar_webhook_outbox (id,workspace_id,event_id,event_type,payload_json,status,attempts,next_attempt_at,created_at,updated_at) SELECT ?,?,?,?,?,'pending',0,?,?,? WHERE ${when.sql}`)
   .bind(crypto.randomUUID(), employeeWorkspace(env), eventId, type, JSON.stringify({ event }), now, now, now, ...when.values)
 
-const written = (env: Env, id: string, revision: number, now: string): Condition => ({ sql: 'EXISTS (SELECT 1 FROM calendar_events WHERE workspace_id=? AND id=? AND revision=? AND updated_at=?)', values: [employeeWorkspace(env), id, revision, now] })
+export const written = (env: Env, id: string, revision: number, now: string): Condition => ({ sql: 'EXISTS (SELECT 1 FROM calendar_events WHERE workspace_id=? AND id=? AND revision=? AND updated_at=?)', values: [employeeWorkspace(env), id, revision, now] })
 const accepted = (results: D1Result[]) => Number(results[0].meta.changes) === 1
 
 export async function saveRequest(env: Env, job: Saved, now: string, replaces?: ScheduleRow) {
@@ -145,9 +153,9 @@ export async function saveRequest(env: Env, job: Saved, now: string, replaces?: 
 /** The statements of a new booking; the first (the event) runs only when `free` holds, the rest only if it ran. */
 export function createStatements(env: Env, job: Saved, slot: Slot, free: Condition, now: string) {
   const workspaceId = employeeWorkspace(env); const done = written(env, job.id, 1, now)
-  const event = { id: job.id, workspaceId, departmentKey: job.departmentKey, title: job.title, start: slot.start, end: slot.end, isAllDay: false, calendarId: 'team', description: job.description, location: job.location, source: 'calendar', revision: 1, createdAt: now, updatedAt: now }
+  const event = { id: job.id, workspaceId, departmentKey: job.departmentKey, title: job.title, start: slot.start, end: slot.end, isAllDay: Boolean(slot.allDay), calendarId: 'team', description: job.description, location: job.location, source: 'calendar', revision: 1, createdAt: now, updatedAt: now }
   return [
-    env.CALENDAR_DB.prepare(`INSERT INTO calendar_events (workspace_id,id,title,start_at,end_at,is_all_day,calendar_id,description,location,source,revision,created_at,updated_at,department_key) SELECT ?,?,?,?,?,0,'team',?,?,'calendar',1,?,?,? WHERE ${free.sql}`).bind(workspaceId, job.id, job.title, slot.start, slot.end, job.description, job.location, now, now, job.departmentKey, ...free.values),
+    env.CALENDAR_DB.prepare(`INSERT INTO calendar_events (workspace_id,id,title,start_at,end_at,is_all_day,calendar_id,description,location,source,revision,created_at,updated_at,department_key) SELECT ?,?,?,?,?,?,'team',?,?,'calendar',1,?,?,? WHERE ${free.sql}`).bind(workspaceId, job.id, job.title, slot.start, slot.end, slot.allDay ? 1 : 0, job.description, job.location, now, now, job.departmentKey, ...free.values),
     outboxWhen(env, job.id, 'calendar.event.created', event, now, done), metaStatement(env, job, false, now, done),
   ]
 }
@@ -155,7 +163,7 @@ export async function createEvent(env: Env, job: Saved, slot: Slot, free: Condit
 
 /** The statements of a change to a booked job; the first runs only on the revision it was read at and when `free` holds. */
 export function updateStatements(env: Env, existing: ScheduleRow, job: Saved, slot: Slot | null, free: Condition, now: string) {
-  const start = slot?.start ?? existing.start_at; const end = slot?.end ?? existing.end_at; const isAllDay = slot ? 0 : existing.is_all_day
+  const start = slot?.start ?? existing.start_at; const end = slot?.end ?? existing.end_at; const isAllDay = slot ? (slot.allDay ? 1 : 0) : existing.is_all_day
   const eventChanged = Boolean(slot) || job.title !== existing.title || job.location !== existing.location || job.description !== existing.description || job.departmentKey !== existing.department_key
   // Status, crew and notes are dispatch-only: they leave the calendar event (and so the CRM and the AccuLynx fingerprint) alone.
   if (!eventChanged) return [metaStatement(env, job, false, now, free)]

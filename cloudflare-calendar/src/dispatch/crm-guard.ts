@@ -5,7 +5,9 @@
 // is kept and a conflict row goes to the audit log. A CRM move into a crew's taken slot is refused like any other.
 import { Temporal } from 'temporal-polyfill'
 import { toZoned } from '../event-time'
-import { timezone, type Env } from '../tenant'
+import { crmHost, timezone, type Env } from '../tenant'
+import { approvalOn, crLabel, fnv, gate, isProduction, lastDateOf, logStatement, scheduleOf, spanSchedule, type Schedule } from './approval'
+import { guessService, type Job } from './rules'
 import * as store from './store'
 
 type Input = { title: string; start: string; end: string; isAllDay?: boolean; calendarId?: string; description?: string; location?: string }
@@ -38,9 +40,28 @@ function span(input: Input, tz: string) {
   return { startTs: toZoned(input.start, tz).epochMilliseconds / 1000, endTs: toZoned(input.end, tz).epochMilliseconds / 1000 }
 }
 
+// ---- Approval gate: a CRM move of a production job, or its delete, goes through Work Orders like a board change. ----
+const crmRequester = (env: Env) => ({ email: `sync@${crmHost(env)}`, name: 'CRM' })
+async function crmGate(env: Env, job: Job, kind: 'move' | 'cancel', schedule: Schedule, revision: number, now: string): Promise<CrmResult | null> {
+  const lastDate = lastDateOf(schedule)
+  const outcome = await gate(env, {
+    source: 'api', sourceRef: `api:${job.id}:${revision}:${kind}:${fnv(JSON.stringify(schedule))}`, requester: crmRequester(env), kind, eventId: job.id, plannedId: job.id, schedule, crew: job.assignee, service: job.service,
+    original: { ...scheduleOf(job), crew: job.assignee }, reason: kind === 'cancel' ? 'Deleted in the CRM' : 'Moved in the CRM', acculynxId: job.acculynxJobId ?? null,
+    proposal: { view: { title: job.title, departmentKey: job.departmentKey, date: schedule.date, lastDate, allDay: schedule.time === null, time: schedule.time ?? 0, minutes: schedule.minutes, assignee: job.assignee, service: job.service } },
+  }, now)
+  if (outcome.kind === 'apply') return null
+  if (outcome.kind === 'pending') return { status: 409, body: { error: 'approval_required', pending: crLabel(outcome.requestId), message: outcome.message } }
+  return { status: outcome.kind === 'refused' ? 409 : 503, body: { error: outcome.message } }
+}
+
 export async function crmPut(env: Env, workspaceId: string, id: string, input: Input, revision: number, now: string): Promise<CrmResult> {
   const current = await env.CALENDAR_DB.prepare('SELECT * FROM calendar_events WHERE workspace_id=? AND id=?').bind(workspaceId, id).first<EventRow>()
   const after = snapshot(input)
+  // A new CRM event lands in "general" with no AccuLynx job, so it is production only if it claims to be AccuLynx crew labor: refused, never booked unapproved.
+  if (!current && approvalOn(env) && isProduction({ departmentKey: 'general', service: guessService(`${input.title}\n${input.description ?? ''}`), details: input.description ?? '' })) {
+    await logStatement(env, { source: 'api', kind: 'book', eventId: id, requester: 'CRM', proposed: after, result: 'refused', message: 'production booking from the CRM' }, now).run()
+    return { status: 409, body: { error: 'approval_required: book production jobs on the board' } }
+  }
   if (!current) {
     await env.CALENDAR_DB.batch([
       env.CALENDAR_DB.prepare(`INSERT OR IGNORE INTO calendar_events (workspace_id,id,title,start_at,end_at,is_all_day,calendar_id,description,location,source,revision,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,'crm',?,?,?)`).bind(workspaceId, id, input.title, input.start, input.end, input.isAllDay ? 1 : 0, input.calendarId ?? 'public', input.description ?? '', input.location ?? '', revision, now, now),
@@ -56,6 +77,10 @@ export async function crmPut(env: Env, workspaceId: string, id: string, input: I
   }
   const scheduled = await store.findScheduled(env, id); const tz = timezone(env)
   const moved = input.start !== current.start_at || input.end !== current.end_at || (input.isAllDay ? 1 : 0) !== current.is_all_day
+  if (moved && scheduled && approvalOn(env)) {
+    const job = store.jobFromRow(scheduled, tz)
+    if (job.status !== 'Canceled' && isProduction(job)) { const held = await crmGate(env, job, 'move', spanSchedule(input.start, input.end, tz), current.revision, now); if (held) return held }
+  }
   const slot = moved && scheduled && scheduled.status !== 'Canceled' && scheduled.assignee ? span(input, tz) : null
   const free = store.slotFree(env, id, scheduled?.assignee ?? '', slot); const quiet = unsent(workspaceId, id)
   const result = await env.CALENDAR_DB.prepare(`UPDATE calendar_events SET title=?,start_at=?,end_at=?,is_all_day=?,calendar_id=?,description=?,location=?,source='crm',revision=?,updated_at=? WHERE workspace_id=? AND id=? AND revision=? AND ${quiet.sql} AND ${free.sql}`)
@@ -76,6 +101,10 @@ export async function crmDelete(env: Env, workspaceId: string, id: string, revis
   if (!current) return { status: 204, body: null }
   const before = snapshot(fromRow(current)); const theirs = revision !== null && /^\d{1,9}$/u.test(revision) ? Number(revision) : null
   const quiet = unsent(workspaceId, id)
+  if (approvalOn(env) && !(theirs !== null && theirs < current.revision)) {
+    const scheduled = await store.findScheduled(env, id); const job = scheduled ? store.jobFromRow(scheduled, timezone(env)) : null
+    if (job && job.status !== 'Canceled' && isProduction(job)) { const held = await crmGate(env, job, 'cancel', scheduleOf(job), current.revision, now); if (held) return held }
+  }
   const deleted = (theirs !== null && theirs < current.revision) ? null
     : await env.CALENDAR_DB.prepare(`DELETE FROM calendar_events WHERE workspace_id=? AND id=? AND revision=? AND ${quiet.sql}`).bind(workspaceId, id, current.revision, ...quiet.values).run()
   if (!deleted || Number(deleted.meta.changes) !== 1) {

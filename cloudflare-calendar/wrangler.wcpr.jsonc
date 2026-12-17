@@ -27,6 +27,8 @@
   // "* * * * *" drains the CRM outbox; "0 1,14,20 * * *" is the AccuLynx sync (06:00/12:00/17:00 Pacific in winter).
   "triggers": { "crons": ["* * * * *", "0 1,14,20 * * *"] },
   "vars": {
+    // Production schedule changes wait for approval in Work Orders (WORKORDERS.requestSchedule); see README "Schedule approval".
+    "SCHEDULE_APPROVAL": "on",
     "BRAND_NAME": "WCPR",
     "BRAND_KIT": "wcpr",
     "ACCULYNX_SYNC": "true",

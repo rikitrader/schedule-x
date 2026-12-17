@@ -1,0 +1,113 @@
+/// <reference types="@cloudflare/workers-types" />
+// Work Orders' answer to a calendar request (DispatchRpc, service binding only; no HTTP route reaches these).
+// applyApprovedChange writes the approved schedule on the board, once per request id; clearPending drops a rejected,
+// expired or withdrawn proposal so its "Pending approval" badge goes away.
+import { Temporal } from 'temporal-polyfill'
+import { employeeMode, employeeWorkspace, timezone, wcprKit, type Env } from '../tenant'
+import { ClientError } from '../util'
+import { crLabel, logStatement, type Proposal } from './approval'
+import { SERVICES, cleanAssignee, clock, guessService, shortDate, type Service } from './rules'
+import type { SyncedEvent } from '../acculynx-sync'
+import * as store from './store'
+
+export type ApprovedChange = { requestId: string; boardEventId: string | null; date: string; days: number; time: number | null; minutes: number; assignee: string; service: string }
+type PendingRow = { request_id: string; event_id: string | null; planned_id: string; source: string; kind: string; proposed_json: string; status: 'waiting' | 'applied' | 'cleared' }
+type BoardProposal = Proposal & { job?: store.Saved; changed?: string[]; sync?: { appointmentId: string; fingerprint: string; sourceRef: string; event: SyncedEvent } }
+
+const REQUEST_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/u
+const EVENT_ID = /^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,191}$/u
+const ACTOR = 'approval:workorders'
+const fail = (error: string) => ({ ok: false as const, error })
+
+function valid(c: ApprovedChange): string | null {
+  if (!c || typeof c !== 'object' || typeof c.requestId !== 'string' || !REQUEST_ID.test(c.requestId)) return 'bad_request_id'
+  if (c.boardEventId !== null && c.boardEventId !== undefined && (typeof c.boardEventId !== 'string' || !EVENT_ID.test(c.boardEventId))) return 'bad_event_id'
+  try { Temporal.PlainDate.from(String(c.date), { overflow: 'reject' }); if (!/^\d{4}-\d{2}-\d{2}$/u.test(c.date)) return 'bad_date' } catch { return 'bad_date' }
+  if (!Number.isInteger(c.days) || c.days < 1 || c.days > 31) return 'bad_days'
+  if (c.time !== null && (!Number.isInteger(c.time) || c.time < 0 || c.time > 1439)) return 'bad_time'
+  if (c.time !== null && (!Number.isInteger(c.minutes) || c.minutes < 15 || c.minutes > 720 || c.time + c.minutes > 1440)) return 'bad_minutes'
+  if (c.time !== null && c.days > 1) return 'multi_day_needs_all_day' // a board job is one entry; several timed days are booked by email (bookFromEmail)
+  if (typeof c.assignee !== 'string' || c.assignee.length > 120) return 'bad_assignee'
+  return null
+}
+
+export async function applyApprovedChange(env: Env, c: ApprovedChange): Promise<{ ok: boolean; error?: string }> {
+  if (!wcprKit(env) || !employeeMode(env)) return fail('dispatch_not_enabled')
+  const invalid = valid(c); if (invalid) return fail(invalid)
+  const workspaceId = employeeWorkspace(env); const now = new Date().toISOString()
+  let pending = await env.CALENDAR_DB.prepare('SELECT request_id,event_id,planned_id,source,kind,proposed_json,status FROM pending_changes WHERE request_id=?').bind(c.requestId).first<PendingRow>()
+  if (pending?.status === 'applied') return { ok: true } // idempotent: the second call changes nothing
+  if (pending?.status === 'cleared') return fail('This request was already cleared on the board; nothing was changed.')
+  const id = pending ? (pending.event_id ?? pending.planned_id) : c.boardEventId
+  if (!id) return fail('unknown_request')
+  if (pending && c.boardEventId && c.boardEventId !== id) return fail('event_mismatch')
+  const row = await store.findScheduled(env, id); const waiting = row ? null : await store.findRequest(env, id)
+  const proposal = (pending ? JSON.parse(pending.proposed_json) : {}) as BoardProposal
+  if (!row && !waiting && !proposal.job && !proposal.sync) return fail('unknown_request') // nothing to apply it to, and nothing to build it from
+  if (!pending) {
+    // Approved somewhere else (no board proposal): record it so it applies once.
+    await env.CALENDAR_DB.prepare("INSERT OR IGNORE INTO pending_changes (request_id,workspace_id,event_id,planned_id,source,source_ref,kind,proposed_json,requester,reason,status,created_at) VALUES (?,?,?,?,'external',?,'move',?,'Work Orders','','waiting',?)")
+      .bind(c.requestId, workspaceId, row || waiting ? id : null, id, `external:${c.requestId}`, JSON.stringify({ view: null }), now).run()
+    pending = { request_id: c.requestId, event_id: id, planned_id: id, source: 'external', kind: 'move', proposed_json: '{}', status: 'waiting' }
+  }
+
+  // Start from the board as it is now; take the fields the requester changed, then the schedule Work Orders approved.
+  const tz = timezone(env); const current = row ? store.jobFromRow(row, tz) : waiting ? store.jobFromRequest(waiting) : null
+  const job: store.Saved = current
+    ? { id, departmentKey: current.departmentKey, title: current.title, location: current.location, description: row?.description ?? current.notes, notes: current.notes, service: (row?.service as Service | null) ?? current.service, assignee: row ? row.own_assignee : current.assignee, status: current.status, urgent: current.urgent, closeout: current.closeout, minutes: current.minutes, acculynxJobId: current.acculynxJobId ?? null, materialCheck: current.materialCheck ?? null }
+    : { ...(proposal.job ?? { id, departmentKey: proposal.sync!.event.departmentKey, title: '', location: '', description: '', notes: '', service: null, assignee: null, status: 'Scheduled', urgent: false, closeout: {}, minutes: 60 }), id }
+  if (current && proposal.job) for (const key of proposal.changed ?? []) (job as Record<string, unknown>)[key] = (proposal.job as Record<string, unknown>)[key]
+  if (current && !current.fromAccuLynx) job.description = job.notes
+  const sync = proposal.sync
+  if (sync) Object.assign(job, { title: sync.event.title, location: sync.event.location, description: sync.event.description, departmentKey: sync.event.departmentKey, notes: current?.notes ?? '' })
+  job.service = SERVICES.find((name) => name === c.service) ?? job.service ?? guessService(`${job.title}\n${job.description}`)
+  const assignee = cleanAssignee(c.assignee); const derived = row && row.own_assignee === null ? row.assignee : null
+  job.assignee = derived !== null && assignee === derived ? null : assignee
+  if (job.status === 'Canceled') job.status = 'Scheduled' // an approved booking or move puts the job back on
+  let slot: store.Slot
+  try { slot = c.time === null ? store.allDaySlot(env, c.date, c.days) : store.slotFor(env, c.date, c.time, c.minutes) }
+  catch (caught) { if (caught instanceof ClientError) return fail(caught.message); throw caught }
+  if (c.time !== null) job.minutes = c.minutes
+
+  // One transaction: claim the request, write the job (same crew-clash rule as any save), mark it applied only if the
+  // job landed, then the audit rows. A second or concurrent call finds it claimed or applied and writes nothing.
+  const token = crypto.randomUUID()
+  const live: store.Condition = { sql: "EXISTS (SELECT 1 FROM pending_changes WHERE request_id=? AND apply_token=? AND status='waiting')", values: [c.requestId, token] }
+  const base = store.slotFree(env, id, assignee, slot); const free = { sql: `(${live.sql}) AND (${base.sql})`, values: [...live.values, ...base.values] }
+  const writes = row ? store.updateStatements(env, row, job, slot, free, now) : store.createStatements(env, job, slot, free, now)
+  const applied: store.Condition = { sql: "EXISTS (SELECT 1 FROM pending_changes WHERE request_id=? AND apply_token=? AND status='applied')", values: [c.requestId, token] }
+  const label = crLabel(c.requestId)
+  const when = `${shortDate(c.date)}${c.time === null ? `, all day${c.days > 1 ? ` (${c.days} days)` : ''}` : `, ${clock(c.time)}`}`
+  const statements = [
+    env.CALENDAR_DB.prepare("UPDATE pending_changes SET apply_token=? WHERE request_id=? AND status='waiting'").bind(token, c.requestId),
+    ...writes,
+    env.CALENDAR_DB.prepare("UPDATE pending_changes SET status='applied',cleared_at=? WHERE request_id=? AND apply_token=? AND status='waiting' AND EXISTS (SELECT 1 FROM dispatch_jobs WHERE workspace_id=? AND id=? AND updated_at=?)").bind(now, c.requestId, token, workspaceId, id, now),
+    env.CALENDAR_DB.prepare(`INSERT INTO calendar_audit_log (id, actor, action, department_key, target, detail_json, created_at) SELECT ?,?,?,?,?,?,? WHERE ${applied.sql}`)
+      .bind(crypto.randomUUID(), ACTOR, row ? 'job.updated' : 'job.created', job.departmentKey, id, JSON.stringify({ title: job.title, changes: [`Approved in Work Orders (${label}): ${when}${assignee ? `, ${assignee}` : ''}`] }), now, ...applied.values),
+    logStatement(env, { source: pending.source, kind: pending.kind, eventId: id, requester: 'Work Orders', proposed: { date: c.date, days: c.days, time: c.time, minutes: c.minutes, crew: assignee, service: job.service }, result: 'applied', requestId: c.requestId }, now, applied),
+  ]
+  if (sync) {
+    // The sync now owns this version: it will not ask again, and it treats the board copy as its own.
+    statements.push(env.CALENDAR_DB.prepare(`INSERT INTO acculynx_appointments (appointment_id,event_id,start_date,fingerprint,synced_at) SELECT ?,?,?,?,? WHERE ${applied.sql} ON CONFLICT(appointment_id) DO UPDATE SET event_id=excluded.event_id,start_date=excluded.start_date,fingerprint=excluded.fingerprint,synced_at=excluded.synced_at`).bind(sync.appointmentId, id, c.date, sync.fingerprint, now, ...applied.values))
+    statements.push(env.CALENDAR_DB.prepare(`UPDATE acculynx_requests SET status='applied',updated_at=? WHERE source_ref=? AND ${applied.sql}`).bind(now, sync.sourceRef, ...applied.values))
+  }
+  await env.CALENDAR_DB.batch(statements)
+  const after = await env.CALENDAR_DB.prepare('SELECT status FROM pending_changes WHERE request_id=?').bind(c.requestId).first<{ status: string }>()
+  if (after?.status === 'applied') return { ok: true }
+  const clash = assignee ? await store.clashMessage(env, id, assignee, slot, () => true) : null
+  await logStatement(env, { source: pending.source, kind: pending.kind, eventId: id, requester: 'Work Orders', proposed: { date: c.date, days: c.days, time: c.time, minutes: c.minutes, crew: assignee }, result: 'apply_failed', requestId: c.requestId, message: clash ?? 'board_changed' }, now).run()
+  return fail(clash ?? 'The board changed at the same moment; nothing was applied. Try again.')
+}
+
+/** Rejected, expired or withdrawn: the proposal stops showing. Idempotent; an unknown id is fine. */
+export async function clearPending(env: Env, input: { requestId: string; boardEventId?: string | null }): Promise<{ ok: boolean }> {
+  if (!wcprKit(env) || !employeeMode(env)) return { ok: false }
+  if (!input || typeof input.requestId !== 'string' || !REQUEST_ID.test(input.requestId)) return { ok: false }
+  const now = new Date().toISOString()
+  const results = await env.CALENDAR_DB.batch([
+    env.CALENDAR_DB.prepare("UPDATE pending_changes SET status='cleared',cleared_at=? WHERE request_id=? AND status='waiting'").bind(now, input.requestId),
+    env.CALENDAR_DB.prepare("UPDATE acculynx_requests SET status='cleared',updated_at=? WHERE request_id=? AND status='waiting'").bind(now, input.requestId),
+  ])
+  if (Number(results[0].meta.changes) === 1) await logStatement(env, { source: 'external', eventId: typeof input.boardEventId === 'string' ? input.boardEventId.slice(0, 192) : null, requester: 'Work Orders', result: 'cleared', requestId: input.requestId }, now).run()
+  return { ok: true }
+}

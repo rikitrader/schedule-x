@@ -27,6 +27,15 @@ export type Job = {
   /** AccuLynx job id the work-orders material check runs against; materialCheck is the last answer (ok, exception, unverified). */
   acculynxJobId?: string | null; materialCheck?: string | null
   opening?: Opening | null
+  /** Content version the board read; a save sends it back and is refused when the job changed since. */
+  version?: string
+  /** Schedule changes waiting for approval in Work Orders (calendar requests). */
+  pending?: PendingView[]
+}
+/** A proposed schedule change waiting in Work Orders; eventId null = a new booking. */
+export type PendingView = {
+  requestId: string; label: string; eventId: string | null; kind: 'book' | 'move' | 'cancel'; source: string; requester: string; reason: string; createdAt: string
+  title: string; departmentKey: string; date: string; lastDate: string; allDay: boolean; time: number; minutes: number; assignee: string; service: Service
 }
 export type Opening = { date: string; time: number }
 export type Busy = { start: number; end: number }

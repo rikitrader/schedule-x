@@ -90,6 +90,20 @@ The calendar has no login of its own on WCPR and Mozaico. Every request hands th
 - Every response sends `Strict-Transport-Security: max-age=63072000; includeSubDomains; preload`, and plain HTTP gets a 301 to HTTPS.
 - MiPolitico: hub Owner/Manager/Staff count as administrators. The shared admin password fallback is throttled in fixed 15-minute windows (5 failures per IP, 50 globally, then 429) and its sessions are 1-hour server-side rows in `calendar_admin_sessions` (logout revokes; delete rows to end all). Public viewing and the shared admin password remain until `HUB_REQUIRED=true`, after which the gate applies to every page there too.
 
+### Schedule approval (WCPR)
+
+On when the tenant has `SCHEDULE_APPROVAL="on"` and the `WORKORDERS` service binding (`wcpr-workorders`, entrypoint `WorkOrdersRpc`); only `wrangler.wcpr.jsonc` sets it. Every other tenant saves as before.
+
+- **Production job** = service Installation or Repair (AccuLynx CrewLabor and MaterialDelivery read as Installation) **and** crew work: the operations department, a linked AccuLynx job, or an AccuLynx CrewLabor appointment. A change is gated when the job is production before or after it.
+- Gated changes (new dated booking, date/time/length, crew, service, department, restore from Canceled) from the board, the CRM API and the AccuLynx sync are not saved. They go to `WORKORDERS.requestSchedule` with a reason (the board asks for one; the sync sends `AccuLynx sync`). The live job stays as it is; the proposal is stored in `pending_changes` and shown as a "Pending approval CR-…" badge plus a dashed card where it would go. Notes, status progress and closeout save directly.
+- Cancel and delete are never held: logged with `requestSchedule` (kind `cancel`), then applied.
+- Fail closed: if Work Orders is unreachable or refuses, nothing is written (503 / 409 with its message).
+- A save or delete sent with an older `baseVersion` / `?version=` than the job now has is refused with 409.
+- Work Orders answers through `DispatchRpc.applyApprovedChange` (applies once per request id, same crew-clash rule as any save) and `DispatchRpc.clearPending` (reject, expire, withdraw). They are service-binding methods only; no HTTP route reaches them.
+- AccuLynx sync: production appointments dated today or later become requests, one per appointment and content fingerprint (`acculynx_requests` remembers the answer); a call Work Orders did not answer is retried next run (at most 40 calls per run). Past appointments and non-production ones sync as before.
+- Every production write attempt is appended to `schedule_write_log` (triggers block update and delete).
+- Turn it on only after Work Orders ships `requestSchedule`: until then every production change fails closed.
+
 Provision a tenant:
 
 ```bash
