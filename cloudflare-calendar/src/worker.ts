@@ -1,6 +1,7 @@
 /// <reference types="@cloudflare/workers-types" />
 import { WorkerEntrypoint } from 'cloudflare:workers'
 import { addChatRequest, type ChatRequest } from './dispatch/chat-intake'
+import { bookFromEmail, cancelFromEmail, type EmailBooking } from './dispatch/email-booking'
 import { adminPasswordLogin, adminPasswordLogout, adminPasswordSession } from './admin-password'
 import { bearerToken, principalFromHub, resolvePrincipal, type Principal } from './auth'
 import { brandAsset, WCPR_RED, wcprHead, wcprIcon, wcprLogo } from './brand'
@@ -233,7 +234,12 @@ async function route(request: Request, env: Env, ctx: ExecutionContext): Promise
 }
 
 /** Service-binding surface for the WCPR Chat assistant (wcpr-alesia). Not reachable from the internet. */
-export class DispatchRpc extends WorkerEntrypoint<Env> { addRequest(input: ChatRequest) { return addChatRequest(this.env, input) } }
+export class DispatchRpc extends WorkerEntrypoint<Env> {
+  addRequest(input: ChatRequest) { return addChatRequest(this.env, input) }
+  // Emailed bookings (calendar@, checked by the Work Orders Worker). The CRM outbox drains after each change.
+  async bookFromEmail(input: EmailBooking) { const result = await bookFromEmail(this.env, input); this.ctx.waitUntil(drainWebhookOutbox(this.env)); return result }
+  async cancelFromEmail(ref: string, by: string) { const result = await cancelFromEmail(this.env, ref, by); this.ctx.waitUntil(drainWebhookOutbox(this.env)); return result }
+}
 
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {

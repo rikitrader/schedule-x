@@ -184,3 +184,28 @@ describe('rules', () => {
     expect(guessService('x\nCalendar: A · CrewLabor')).toBe('Installation'); expect(guessService('Leak at chimney')).toBe('Repair'); expect(guessService('Estimate')).toBe('Inspection')
   })
 })
+
+describe('bookings by email (calendar@)', () => {
+  const b = { ref: 'cal-abc123', title: 'Job 1591 · Ana Ruiz', location: '12 Pine Ave, Sunland', service: 'Installation', date: '2027-03-02', time: 420, minutes: 480, days: 2, assignee: 'Crew A', notes: 'Tear off and dry in', by: 'office@example.com' }
+  it('books one entry per day, moves the same booking, and cancels it', async () => {
+    const { bookFromEmail, cancelFromEmail } = await import('./email-booking')
+    const first = await bookFromEmail(env, b); expect(first).toMatchObject({ ok: true, ids: ['mail-cal-abc123-1', 'mail-cal-abc123-2'], moved: false })
+    const board = (await api('office', 'GET', '/board?from=2027-03-02&to=2027-03-03')).body.jobs.filter((j: any) => j.id.startsWith('mail-'))
+    expect(board).toHaveLength(2); expect(board[0]).toMatchObject({ assignee: 'Crew A', service: 'Installation' })
+    // Moving by one day overlaps the booking itself, which is not a clash; a move to one day cancels day 2.
+    const mv = await bookFromEmail(env, { ...b, date: '2027-03-03', days: 1 }); expect(mv).toMatchObject({ ok: true, moved: true })
+    expect(count("SELECT COUNT(*) FROM dispatch_jobs WHERE id='mail-cal-abc123-2' AND status='Canceled'")).toBe(1)
+    expect(await cancelFromEmail(env, 'cal-abc123', 'office@example.com')).toEqual({ canceled: 1 })
+  })
+  it('refuses a clash with another job before writing any day', async () => {
+    const { bookFromEmail } = await import('./email-booking')
+    expect((await api('office', 'POST', '/jobs', job('Other roof', at(600, 60, '2027-03-03')))).status).toBe(201)
+    const r = await bookFromEmail(env, b); expect(r.ok).toBe(false); expect((r as any).error).toContain('Crew A already has')
+    expect(count("SELECT COUNT(*) FROM dispatch_jobs WHERE id LIKE 'mail-%'")).toBe(0)
+  })
+  it('refuses bad input and other tenants', async () => {
+    const { bookFromEmail } = await import('./email-booking')
+    await expect(bookFromEmail(env, { ...b, ref: "x' OR 1" })).rejects.toThrow(); await expect(bookFromEmail(env, { ...b, date: '2027-13-40' })).rejects.toThrow()
+    await expect(bookFromEmail(makeEnv({ BRAND_KIT: '' }), b)).rejects.toThrow()
+  })
+})
