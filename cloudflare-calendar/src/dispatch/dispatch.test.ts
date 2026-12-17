@@ -203,6 +203,15 @@ describe('bookings by email (calendar@)', () => {
     const r = await bookFromEmail(env, b); expect(r.ok).toBe(false); expect((r as any).error).toContain('Crew A already has')
     expect(count("SELECT COUNT(*) FROM dispatch_jobs WHERE id LIKE 'mail-%'")).toBe(0)
   })
+  it('lists the days for an approval summary; bad ranges and other tenants refused', async () => {
+    const { bookFromEmail, scheduleForDays } = await import('./email-booking')
+    await bookFromEmail(env, { ...b, acculynxId: undefined }); expect((await api('office', 'POST', '/jobs', job('Other roof', at(600, 60, '2027-03-05')))).status).toBe(201)
+    const rows = await scheduleForDays(env, '2027-03-01', '2027-03-07')
+    expect(rows.map((r) => r.date)).toEqual(['2027-03-02', '2027-03-03', '2027-03-05'])
+    expect(rows[0]).toMatchObject({ assignee: 'Crew A', service: 'Installation', time: 420, title: 'Job 1591 · Ana Ruiz' })
+    await expect(scheduleForDays(env, '2027-03-07', '2027-03-01')).rejects.toThrow(); await expect(scheduleForDays(env, '2027-01-01', '2027-03-01')).rejects.toThrow()
+    await expect(scheduleForDays(makeEnv({ BRAND_KIT: '' }), '2027-03-01', '2027-03-02')).rejects.toThrow()
+  })
   it('refuses bad input and other tenants', async () => {
     const { bookFromEmail } = await import('./email-booking')
     await expect(bookFromEmail(env, { ...b, ref: "x' OR 1" })).rejects.toThrow(); await expect(bookFromEmail(env, { ...b, date: '2027-13-40' })).rejects.toThrow()

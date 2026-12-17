@@ -1,7 +1,7 @@
 /// <reference types="@cloudflare/workers-types" />
 import { WorkerEntrypoint } from 'cloudflare:workers'
 import { addChatRequest, type ChatRequest } from './dispatch/chat-intake'
-import { bookFromEmail, cancelFromEmail, type EmailBooking } from './dispatch/email-booking'
+import { scheduleForDays, bookFromEmail, cancelFromEmail, type EmailBooking } from './dispatch/email-booking'
 import { crmDelete, crmPut, type CrmResult } from './dispatch/crm-guard'
 import { adminPasswordLogin, adminPasswordLogout, adminPasswordSession } from './admin-password'
 import { bearerToken, principalFromHub, resolvePrincipal, type Principal } from './auth'
@@ -251,6 +251,8 @@ export class DispatchRpc extends WorkerEntrypoint<Env> {
   addRequest(input: ChatRequest) { return addChatRequest(this.env, input) }
   // Emailed bookings (calendar@, checked by the Work Orders Worker). The CRM outbox drains after each change.
   async bookFromEmail(input: EmailBooking) { const result = await bookFromEmail(this.env, input); this.ctx.waitUntil(drainWebhookOutbox(this.env)); return result }
+  // Read-only: every dated job in a range, for the approval summary of a calendar request (Work Orders Worker).
+  scheduleForDays(from: string, to: string) { return scheduleForDays(this.env, from, to) }
   async cancelFromEmail(ref: string, by: string) { const result = await cancelFromEmail(this.env, ref, by); this.ctx.waitUntil(drainWebhookOutbox(this.env)); return result }
 }
 
