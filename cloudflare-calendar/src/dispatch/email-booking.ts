@@ -1,8 +1,9 @@
 /// <reference types="@cloudflare/workers-types" />
+import { Temporal } from 'temporal-polyfill'
 import { employeeMode, employeeWorkspace, timezone, wcprKit, type Env } from '../tenant'
 import { ClientError } from '../util'
 import { checkMaterial, ACCULYNX_JOB_ID, needsMaterialCheck } from './material'
-import { BUFFER_MINUTES, SERVICES, assigneeKey, cleanAssignee, clock, shortDate, type Service } from './rules'
+import { BUFFER_MINUTES, SERVICES, assigneeKey, cleanAssignee, clock, redactMoney, shortDate, type Service } from './rules'
 import * as store from './store'
 import { offDayReason, workingDays } from './work-calendar'
 
@@ -113,4 +114,22 @@ export async function cancelFromEmail(env: Env, ref: string, by: string): Promis
   const canceled = results.filter((result) => Number(result.meta.changes) === 1).length
   await auditStatement(env, crypto.randomUUID(), by, 'job.updated', dayId(ref, 0), { title: rows[0].title, changes: [`Canceled by email (${canceled} day${canceled === 1 ? '' : 's'})`] }, now).run()
   return { canceled }
+}
+
+export type DayRow = { id: string; date: string; lastDate: string; time: number | null; minutes: number; title: string; location: string; assignee: string; service: string; status: string; acculynxJobId: string | null }
+// Executives' own appointments stay on the board; a booking summary never carries them.
+const SUMMARY_DEPARTMENTS = ['operations', 'sales']
+
+/** Jobs on the board between two dates (at most 31 days, canceled ones left out, amounts removed). */
+export async function scheduleForDays(env: Env, from: string, to: string): Promise<DayRow[]> {
+  if (!wcprKit(env) || !employeeMode(env)) throw new Error('dispatch_not_enabled')
+  const day = (value: string) => { if (!/^\d{4}-\d{2}-\d{2}$/u.test(value)) throw new Error('bad_range'); return Temporal.PlainDate.from(value, { overflow: 'reject' }) }
+  const start = day(from); const end = day(to)
+  if (Temporal.PlainDate.compare(start, end) > 0 || start.until(end).total('days') > 31) throw new Error('bad_range')
+  const epoch = (date: Temporal.PlainDate) => date.toZonedDateTime({ timeZone: timezone(env) }).epochMilliseconds / 1000
+  const rows = await store.scheduleBetween(env, SUMMARY_DEPARTMENTS, epoch(start), epoch(end.add({ days: 1 })))
+  return rows.filter((row) => row.status !== 'Canceled').slice(0, 300).map((row) => {
+    const job = store.jobFromRow(row, timezone(env))
+    return { id: job.id, date: job.date, lastDate: job.lastDate, time: job.allDay ? null : job.time, minutes: job.minutes, title: redactMoney(job.title).slice(0, 120), location: redactMoney(job.location).slice(0, 160), assignee: job.assignee, service: job.service, status: job.status, acculynxJobId: job.acculynxJobId ?? null }
+  })
 }
