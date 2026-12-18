@@ -261,6 +261,12 @@ export class DispatchRpc extends WorkerEntrypoint<Env> {
   clearPending(input: { requestId: string; boardEventId?: string | null }) { return clearPending(this.env, input) }
 }
 
+/** The WCPR Chat assistant's own entrypoint: it can only file requests. A Worker bound to DispatchRpc can also call
+ *  bookFromEmail and applyApprovedChange (Work Orders' approved-change path), so the assistant binds here instead. */
+export class ChatRpc extends WorkerEntrypoint<Env> {
+  addRequest(input: ChatRequest) { return addChatRequest(this.env, input) }
+}
+
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url)

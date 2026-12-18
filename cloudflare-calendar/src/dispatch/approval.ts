@@ -48,11 +48,17 @@ export function isProduction(job: { departmentKey?: string | null; service?: str
 /** Installation or Repair assigned to a crew that works production jobs (seen on one lately, or a crew-app crew). */
 export async function productionCrew(env: Env, service: string | null | undefined, assignee: string | null | undefined) {
   const key = crewKey(assignee ?? ''); if (!key || !service || !PRODUCTION_SERVICES.includes(service as Service)) return false
-  if (env.CREW) { try { if ((await env.CREW.catalog()).crews.some((crew) => crewKey(crew.name) === key)) return true } catch { /* crew app down: the board's own history decides */ } }
+  return (await productionCrews(env))(service, assignee)
+}
+/** productionCrew for many checks (one AccuLynx sync run): the crew app's roster and the board's history are read once. */
+export async function productionCrews(env: Env): Promise<(service: string | null | undefined, assignee: string | null | undefined) => boolean> {
+  const names = new Set<string>()
+  if (env.CREW) { try { for (const crew of (await env.CREW.catalog()).crews) names.add(crewKey(crew.name)) } catch { /* crew app down: the board's own history decides */ } }
   const since = new Date(Date.now() - 120 * 86_400_000).toISOString().slice(0, 10)
   const rows = await env.CALENDAR_DB.prepare("SELECT DISTINCT s.assignee AS name FROM dispatch_schedule s LEFT JOIN dispatch_jobs d ON d.workspace_id=s.workspace_id AND d.id=s.id AND d.is_request=0 WHERE s.workspace_id=? AND s.start_at>=? AND s.assignee<>'' AND s.service IN ('Installation','Repair') AND (s.department_key='operations' OR d.acculynx_job_id IS NOT NULL OR s.description LIKE '%· CrewLabor%') LIMIT 500")
     .bind(employeeWorkspace(env), since).all<{ name: string }>()
-  return rows.results.some((row) => crewKey(row.name) === key)
+  for (const row of rows.results) names.add(crewKey(row.name))
+  return (service, assignee) => { const key = crewKey(assignee ?? ''); return Boolean(key && service && PRODUCTION_SERVICES.includes(service as Service) && names.has(key)) }
 }
 const crewKey = (name: string) => name.trim().replace(/\s+/gu, ' ').toLowerCase()
 

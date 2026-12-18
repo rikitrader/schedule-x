@@ -2,6 +2,7 @@
 import { Temporal } from 'temporal-polyfill'
 import { employeeMode, employeeWorkspace, timezone, wcprKit, type Env } from '../tenant'
 import { ClientError } from '../util'
+import { approvalOn, clearWaiting, logStatement } from './approval'
 import { checkMaterial, ACCULYNX_JOB_ID, needsMaterialCheck } from './material'
 import { BUFFER_MINUTES, SERVICES, assigneeKey, cleanAssignee, clock, redactMoney, shortDate, type Service } from './rules'
 import * as store from './store'
@@ -81,7 +82,9 @@ export async function bookFromEmail(env: Env, b: EmailBooking): Promise<BookingR
   }
   // A move to fewer days cancels the days left over (every one of them, gaps included).
   for (const id of allDayIds(b.ref).slice(days.length)) { const row = existing.get(id); if (row && row.status !== 'Canceled') writes.push(...cancelStatements(env, row, live, now)) }
-  const results = await env.CALENDAR_DB.batch([auditStatement(env, marker, b.by, moved ? 'job.updated' : 'job.created', days[0].id, { title: clip(b.title, 200), changes }, now), ...checks, ...writes])
+  // Work Orders calls this only for a request a decider accepted (calendar@ bookings wait there first): the append-only log records the write.
+  const logged = approvalOn(env) ? [logStatement(env, { source: 'email', sourceRef: `email:${b.ref}`, kind: moved ? 'move' : 'book', eventId: days[0].id, requester: `email:${clip(b.by, 120)}`, proposed: { date: dates[0], days: dates.length, time: b.time, minutes: b.minutes, crew: assignee, service }, result: 'applied_by_workorders' }, now, live)] : []
+  const results = await env.CALENDAR_DB.batch([auditStatement(env, marker, b.by, moved ? 'job.updated' : 'job.created', days[0].id, { title: clip(b.title, 200), changes }, now), ...checks, ...writes, ...logged])
   const landed = Number(results[0].meta.changes) === 1 && results.slice(1, 1 + checks.length).every((result) => Number(result.meta.changes) === 0)
   if (!landed) {
     for (const day of days) { const clash = await store.clashMessage(env, day.id, assignee, day.slot, () => true); if (clash && !(await sameBookingClash(env, b.ref, assignee, day.slot))) return { ok: false, error: clash } }
@@ -112,6 +115,8 @@ export async function cancelFromEmail(env: Env, ref: string, by: string): Promis
   if (!rows.length) return { canceled: 0 }
   const results = await env.CALENDAR_DB.batch(rows.flatMap((row) => cancelStatements(env, row, store.ALWAYS, now)))
   const canceled = results.filter((result) => Number(result.meta.changes) === 1).length
+  // A cancel never waits; it is logged, and nothing still waiting for these days may bring them back.
+  if (approvalOn(env)) await env.CALENDAR_DB.batch(rows.flatMap((row) => [...clearWaiting(env, row.id, 'job_canceled', now), logStatement(env, { source: 'email', sourceRef: `email:${ref}`, kind: 'cancel', eventId: row.id, requester: `email:${clip(by, 120)}`, result: 'applied_immediately' }, now)]))
   await auditStatement(env, crypto.randomUUID(), by, 'job.updated', dayId(ref, 0), { title: rows[0].title, changes: [`Canceled by email (${canceled} day${canceled === 1 ? '' : 's'})`] }, now).run()
   return { canceled }
 }

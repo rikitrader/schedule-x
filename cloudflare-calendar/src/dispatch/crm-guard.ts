@@ -81,7 +81,10 @@ export async function crmPut(env: Env, workspaceId: string, id: string, input: I
   const moved = input.start !== current.start_at || input.end !== current.end_at || (input.isAllDay ? 1 : 0) !== current.is_all_day
   if (scheduled && approvalOn(env)) {
     const job = store.jobFromRow(scheduled, tz)
-    if (await liveProduction(env, job)) {
+    // A guessed service follows the name and notes, so a CRM rename ("Inspection" → "Re-roof") can make a job production: test the CRM's version too.
+    const service = scheduled.service ?? guessService(`${input.title}\n${input.description ?? ''}`)
+    const becomes = job.status !== 'Canceled' && (isProduction({ departmentKey: job.departmentKey, service, acculynxJobId: job.acculynxJobId, details: input.description ?? '' }) || await productionCrew(env, service, job.assignee))
+    if (await liveProduction(env, job) || becomes) {
       // The name and the notes carry what makes a job production (the guessed service, the AccuLynx crew marker), and a
       // schedule request cannot carry them: the CRM may not change them on a production job. Change them on the board.
       if (input.title !== current.title || (input.description ?? '') !== current.description) {

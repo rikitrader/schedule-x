@@ -99,11 +99,14 @@ On when the tenant has `SCHEDULE_APPROVAL="on"`; it needs the `WORKORDERS` servi
 - Cancel and delete are never held: logged with `requestSchedule` (kind `cancel`), then applied. If Work Orders is down the cancel is applied anyway (`schedule_write_log` result `unlogged_cancel`) and its log entry is sent again on the next minute cron (`unlogged_cancels`). A cancel, delete or send-back clears every proposal still waiting for that job.
 - Fail closed otherwise: if Work Orders is unreachable or refuses, nothing is written (503 / 409 with its message).
 - One waiting proposal per job: a newer one replaces the older. Each proposal records the job version it was made on; `applyApprovedChange` refuses `stale_proposal` once the board moved past it (or it was replaced), and `job_canceled` for a job that was canceled or deleted (only an approved restore, kind `book`, brings a canceled job back).
-- The CRM may not rename or change the notes of a production job (409 `approval_required`); production is decided from the board row before the edit, never from the CRM's text.
+- The CRM may not rename or change the notes of a job that is production before the edit, or that its new name or notes would make production (a guessed service, the crew-labor marker): 409 `approval_required`.
 - A save or delete sent with an older `baseVersion` / `?version=` than the job now has is refused with 409.
 - Work Orders answers through `DispatchRpc.applyApprovedChange` (applies once per request id, same crew-clash rule as any save) and `DispatchRpc.clearPending` (reject, expire, withdraw). They are service-binding methods only; no HTTP route reaches them.
 - AccuLynx sync: production appointments dated today or later become requests, one per appointment and content fingerprint (`acculynx_requests` remembers the answer); a call Work Orders did not answer is retried next run (at most 40 calls per run). When AccuLynx moves on to a newer version, or back to what the board has, the older waiting request is cleared and can no longer be applied. Past appointments and non-production ones sync as before.
 - Every production write attempt is appended to `schedule_write_log` (triggers block update and delete).
+- Email bookings (`DispatchRpc.bookFromEmail`) are written only after a decider accepts the calendar@ request in Work Orders; the write is logged as `applied_by_workorders`. An email cancel (`cancelFromEmail`) is logged and clears what still waits for those days.
+- The AccuLynx sync uses the board's production test, crew included: an install or repair on a crew that works production jobs is held even when its AccuLynx calendar maps outside operations.
+- The WCPR Chat assistant binds to entrypoint `ChatRpc` (requests only). `DispatchRpc` also carries the approved-change methods, so only Work Orders should bind to it.
 - Turn it on only after Work Orders ships `requestSchedule`: until then every production change fails closed.
 
 Provision a tenant:
