@@ -4,6 +4,7 @@ import { addChatRequest, type ChatRequest } from './dispatch/chat-intake'
 import { scheduleForDays, bookFromEmail, cancelFromEmail, type EmailBooking } from './dispatch/email-booking'
 import { crmDelete, crmPut, type CrmResult } from './dispatch/crm-guard'
 import { applyApprovedChange, clearPending, type ApprovedChange } from './dispatch/approved'
+import { retryUnloggedCancels } from './dispatch/approval'
 import { adminPasswordLogin, adminPasswordLogout, adminPasswordSession } from './admin-password'
 import { bearerToken, principalFromHub, resolvePrincipal, type Principal } from './auth'
 import { brandAsset, WCPR_RED, wcprHead, wcprIcon, wcprLogo } from './brand'
@@ -270,5 +271,5 @@ export default {
     const headers = new Headers(response.headers); headers.set('strict-transport-security', HSTS)
     return new Response(response.body, { status: response.status, statusText: response.statusText, headers })
   },
-  async scheduled(event: ScheduledController, env: Env, ctx: ExecutionContext) { ctx.waitUntil(event.cron === ACCULYNX_SYNC_CRON ? runAccuLynxSync(env, outboxStatement) : drainWebhookOutbox(env)) },
+  async scheduled(event: ScheduledController, env: Env, ctx: ExecutionContext) { ctx.waitUntil(event.cron === ACCULYNX_SYNC_CRON ? runAccuLynxSync(env, outboxStatement) : Promise.all([drainWebhookOutbox(env), retryUnloggedCancels(env).catch((caught) => console.error('unlogged_cancel_retry_failed', String(caught).slice(0, 200)))])) },
 } satisfies ExportedHandler<Env>

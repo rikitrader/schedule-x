@@ -6,7 +6,7 @@
 import { Temporal } from 'temporal-polyfill'
 import { toZoned } from '../event-time'
 import { crmHost, timezone, type Env } from '../tenant'
-import { approvalOn, crLabel, fnv, gate, isProduction, lastDateOf, logStatement, scheduleOf, spanSchedule, type Schedule } from './approval'
+import { approvalOn, clearForCanceled, crLabel, fnv, gate, isProduction, lastDateOf, logStatement, productionCrew, scheduleOf, spanSchedule, type Schedule } from './approval'
 import { guessService, type Job } from './rules'
 import * as store from './store'
 
@@ -41,6 +41,8 @@ function span(input: Input, tz: string) {
 }
 
 // ---- Approval gate: a CRM move of a production job, or its delete, goes through Work Orders like a board change. ----
+/** Production is decided from the board row as it is BEFORE the edit (stored service, department, AccuLynx link, crew), never from the CRM's text. */
+const liveProduction = async (env: Env, job: Job) => job.status !== 'Canceled' && (isProduction(job) || await productionCrew(env, job.service, job.assignee))
 const crmRequester = (env: Env) => ({ email: `sync@${crmHost(env)}`, name: 'CRM' })
 async function crmGate(env: Env, job: Job, kind: 'move' | 'cancel', schedule: Schedule, revision: number, now: string): Promise<CrmResult | null> {
   const lastDate = lastDateOf(schedule)
@@ -77,9 +79,17 @@ export async function crmPut(env: Env, workspaceId: string, id: string, input: I
   }
   const scheduled = await store.findScheduled(env, id); const tz = timezone(env)
   const moved = input.start !== current.start_at || input.end !== current.end_at || (input.isAllDay ? 1 : 0) !== current.is_all_day
-  if (moved && scheduled && approvalOn(env)) {
+  if (scheduled && approvalOn(env)) {
     const job = store.jobFromRow(scheduled, tz)
-    if (job.status !== 'Canceled' && isProduction(job)) { const held = await crmGate(env, job, 'move', spanSchedule(input.start, input.end, tz), current.revision, now); if (held) return held }
+    if (await liveProduction(env, job)) {
+      // The name and the notes carry what makes a job production (the guessed service, the AccuLynx crew marker), and a
+      // schedule request cannot carry them: the CRM may not change them on a production job. Change them on the board.
+      if (input.title !== current.title || (input.description ?? '') !== current.description) {
+        await logStatement(env, { source: 'api', kind: 'move', eventId: id, requester: 'CRM', original: before, proposed: after, result: 'refused', message: 'title or notes of a production job from the CRM' }, now).run()
+        return { status: 409, body: { error: 'approval_required: this is a production job; change its name or notes on the board' } }
+      }
+      if (moved) { const held = await crmGate(env, job, 'move', spanSchedule(input.start, input.end, tz), current.revision, now); if (held) return held }
+    }
   }
   const slot = moved && scheduled && scheduled.status !== 'Canceled' && scheduled.assignee ? span(input, tz) : null
   const free = store.slotFree(env, id, scheduled?.assignee ?? '', slot); const quiet = unsent(workspaceId, id)
@@ -103,7 +113,7 @@ export async function crmDelete(env: Env, workspaceId: string, id: string, revis
   const quiet = unsent(workspaceId, id)
   if (approvalOn(env) && !(theirs !== null && theirs < current.revision)) {
     const scheduled = await store.findScheduled(env, id); const job = scheduled ? store.jobFromRow(scheduled, timezone(env)) : null
-    if (job && job.status !== 'Canceled' && isProduction(job)) { const held = await crmGate(env, job, 'cancel', scheduleOf(job), current.revision, now); if (held) return held }
+    if (job && await liveProduction(env, job)) { const held = await crmGate(env, job, 'cancel', scheduleOf(job), current.revision, now); if (held) return held }
   }
   const deleted = (theirs !== null && theirs < current.revision) ? null
     : await env.CALENDAR_DB.prepare(`DELETE FROM calendar_events WHERE workspace_id=? AND id=? AND revision=? AND ${quiet.sql}`).bind(workspaceId, id, current.revision, ...quiet.values).run()
@@ -112,5 +122,6 @@ export async function crmDelete(env: Env, workspaceId: string, id: string, revis
     return { status: 409, body: { error: 'board_newer' } }
   }
   await auditRow(env, crypto.randomUUID(), 'event.deleted', current, id, { title: current.title, changes: ['Deleted by the CRM'], before }, now).run()
+  await clearForCanceled(env, id, now)
   return { status: 204, body: null }
 }

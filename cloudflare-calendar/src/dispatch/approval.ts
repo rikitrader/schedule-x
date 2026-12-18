@@ -4,7 +4,8 @@
 // The board keeps the live job as it was and shows the proposal as "Pending approval". Work Orders applies an accepted
 // change through DispatchRpc.applyApprovedChange and clears a rejected one through DispatchRpc.clearPending.
 // Cancels (and deletes) are never held: they are logged in Work Orders, then applied at once. When Work Orders cannot
-// be reached, or refuses, nothing is written (fail closed). Every production write attempt is logged in
+// be reached, or refuses, nothing is written (fail closed), except a cancel: it is applied anyway and its Work Orders log
+// entry is sent again on the next cron run (unlogged_cancels). Every production write attempt is logged in
 // schedule_write_log (append-only).
 import { Temporal } from 'temporal-polyfill'
 import { toZoned } from '../event-time'
@@ -29,8 +30,8 @@ export type GateSource = 'board' | 'bulk' | 'api' | 'acculynx'
 export type Outcome = { kind: 'apply' } | { kind: 'pending'; requestId: string; message: string } | { kind: 'refused'; message: string } | { kind: 'unreachable'; message: string }
 export type Schedule = { date: string; days: number; time: number | null; minutes: number }
 
-/** The gate is on only where both the flag and the Work Orders binding are present. Every other tenant: as before. */
-export const approvalOn = (env: Pick<Env, 'SCHEDULE_APPROVAL' | 'WORKORDERS'>) => env.SCHEDULE_APPROVAL === 'on' && Boolean(env.WORKORDERS)
+/** The gate is on where the flag is. Without the Work Orders binding it fails closed (every production change: 503). */
+export const approvalOn = (env: Pick<Env, 'SCHEDULE_APPROVAL'>) => env.SCHEDULE_APPROVAL === 'on'
 
 export const PRODUCTION_SERVICES: readonly Service[] = ['Installation', 'Repair']
 /**
@@ -43,6 +44,17 @@ export function isProduction(job: { departmentKey?: string | null; service?: str
   if (!job.service || !PRODUCTION_SERVICES.includes(job.service as Service)) return false
   return job.departmentKey === 'operations' || Boolean(job.acculynxJobId) || /· CrewLabor\b/u.test(job.details ?? '')
 }
+
+/** Installation or Repair assigned to a crew that works production jobs (seen on one lately, or a crew-app crew). */
+export async function productionCrew(env: Env, service: string | null | undefined, assignee: string | null | undefined) {
+  const key = crewKey(assignee ?? ''); if (!key || !service || !PRODUCTION_SERVICES.includes(service as Service)) return false
+  if (env.CREW) { try { if ((await env.CREW.catalog()).crews.some((crew) => crewKey(crew.name) === key)) return true } catch { /* crew app down: the board's own history decides */ } }
+  const since = new Date(Date.now() - 120 * 86_400_000).toISOString().slice(0, 10)
+  const rows = await env.CALENDAR_DB.prepare("SELECT DISTINCT s.assignee AS name FROM dispatch_schedule s LEFT JOIN dispatch_jobs d ON d.workspace_id=s.workspace_id AND d.id=s.id AND d.is_request=0 WHERE s.workspace_id=? AND s.start_at>=? AND s.assignee<>'' AND s.service IN ('Installation','Repair') AND (s.department_key='operations' OR d.acculynx_job_id IS NOT NULL OR s.description LIKE '%· CrewLabor%') LIMIT 500")
+    .bind(employeeWorkspace(env), since).all<{ name: string }>()
+  return rows.results.some((row) => crewKey(row.name) === key)
+}
+const crewKey = (name: string) => name.trim().replace(/\s+/gu, ' ').toLowerCase()
 
 export const crLabel = (id: string) => (/^CR-/iu.test(id) ? id : `CR-${id}`)
 const UNREACHABLE = 'Work Orders did not answer, so nothing was saved. Try again in a minute.'
@@ -89,18 +101,62 @@ export function logStatement(env: Env, entry: LogEntry, now: string, when: { sql
 export type Proposal = { view: Omit<PendingView, 'requestId' | 'label' | 'eventId' | 'kind' | 'source' | 'requester' | 'reason' | 'createdAt'>; [key: string]: unknown }
 export type GateInput = { source: GateSource; sourceRef: string; requester: { email: string; name: string | null }; kind: 'book' | 'move' | 'cancel'; eventId: string | null; plannedId: string; schedule: Schedule; crew: string; service: string; original: ScheduleRequest['original']; reason: string; acculynxId: string | null; proposal: Proposal }
 
-/** Asks Work Orders; logs the attempt; on "waiting" stores the proposal. `apply` = go ahead and write. */
+/** The version of a board job (the same fnv the editor sees as Job.version), or null when there is none. */
+export async function boardVersion(env: Env, id: string | null) {
+  if (!id) return null
+  const ws = employeeWorkspace(env)
+  const row = await env.CALENDAR_DB.prepare('SELECT * FROM dispatch_schedule WHERE workspace_id=? AND id=?').bind(ws, id).first()
+    ?? await env.CALENDAR_DB.prepare('SELECT * FROM dispatch_jobs WHERE workspace_id=? AND id=? AND is_request=1').bind(ws, id).first()
+  return row ? fnv(JSON.stringify(row)) : null
+}
+
+/** Statements that stop every proposal still waiting for one job (and the sync's record of it), with the reason why. */
+export function clearWaiting(env: Env, id: string, reason: 'replaced' | 'superseded' | 'job_canceled', now: string, keep: string | null = null) {
+  const open = "workspace_id=? AND status='waiting' AND COALESCE(event_id, planned_id)=? AND request_id<>?"; const values = [employeeWorkspace(env), id, keep ?? '']
+  return [
+    env.CALENDAR_DB.prepare(`UPDATE acculynx_requests SET status='cleared',updated_at=? WHERE status='waiting' AND request_id IN (SELECT request_id FROM pending_changes WHERE ${open})`).bind(now, ...values),
+    env.CALENDAR_DB.prepare(`INSERT INTO schedule_write_log (id,created_at,source,event_id,requester,result,request_id,message) SELECT lower(hex(randomblob(16))),?,source,?,'calendar','cleared',request_id,? FROM pending_changes WHERE ${open}`).bind(now, id, reason, ...values),
+    env.CALENDAR_DB.prepare(`UPDATE pending_changes SET status='cleared',cleared_reason=?,cleared_at=? WHERE ${open}`).bind(reason, now, ...values),
+  ]
+}
+/** A cancel (status Canceled, sent back to requests, deleted) was applied: nothing still waiting may bring the job back. */
+export const clearForCanceled = async (env: Env, id: string, now: string) => { await env.CALENDAR_DB.batch(clearWaiting(env, id, 'job_canceled', now)) }
+
+/** Asks Work Orders; logs the attempt; on "waiting" stores the proposal (and retires an older one for the same job). `apply` = go ahead and write. */
 export async function gate(env: Env, input: GateInput, now: string): Promise<Outcome> {
   const request: ScheduleRequest = { source: input.source, sourceRef: input.sourceRef.slice(0, 200), requester: input.requester, acculynxId: input.acculynxId, jobNumber: null, kind: input.kind, crew: input.crew, service: input.service, ...input.schedule, original: input.original, reason: input.reason, boardEventId: input.plannedId }
-  const outcome = await askWorkOrders(env, request)
+  let outcome = await askWorkOrders(env, request)
+  // A cancel is never held: Work Orders down, it is applied anyway and its log entry is sent again next cron run.
+  const unlogged = input.kind === 'cancel' && outcome.kind === 'unreachable'; if (unlogged) outcome = { kind: 'apply' }
   const who = `${input.requester.name ?? ''} <${input.requester.email}>`.trim()
-  const statements = [logStatement(env, { source: input.source, sourceRef: request.sourceRef, kind: input.kind, eventId: input.eventId ?? input.plannedId, requester: who, original: input.original, proposed: { ...input.schedule, crew: input.crew, service: input.service }, reason: input.reason, result: outcome.kind === 'pending' ? 'waiting' : outcome.kind === 'apply' ? 'applied_immediately' : outcome.kind, requestId: outcome.kind === 'pending' ? outcome.requestId : null, message: 'message' in outcome ? outcome.message : null }, now)]
+  const statements = [logStatement(env, { source: input.source, sourceRef: request.sourceRef, kind: input.kind, eventId: input.eventId ?? input.plannedId, requester: who, original: input.original, proposed: { ...input.schedule, crew: input.crew, service: input.service }, reason: input.reason, result: unlogged ? 'unlogged_cancel' : outcome.kind === 'pending' ? 'waiting' : outcome.kind === 'apply' ? 'applied_immediately' : outcome.kind, requestId: outcome.kind === 'pending' ? outcome.requestId : null, message: 'message' in outcome ? outcome.message : null }, now)]
+  if (unlogged) statements.push(env.CALENDAR_DB.prepare("INSERT INTO unlogged_cancels (id,request_json,status,attempts,created_at,updated_at) VALUES (?,?,'waiting',0,?,?)").bind(crypto.randomUUID(), JSON.stringify(request), now, now))
   if (outcome.kind === 'pending') {
+    // The proposal remembers the board version it was made on: once the job moves past it, it can no longer be applied.
+    const proposal = { ...input.proposal, baseVersion: await boardVersion(env, input.eventId) }
+    // One waiting proposal per job: a newer one replaces the older (Work Orders replaces the same job + crew already).
+    if (input.eventId) statements.push(...clearWaiting(env, input.eventId, 'replaced', now, outcome.requestId))
     statements.push(env.CALENDAR_DB.prepare('INSERT OR IGNORE INTO pending_changes (request_id,workspace_id,event_id,planned_id,source,source_ref,kind,proposed_json,original_json,requester,reason,status,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,\'waiting\',?)')
-      .bind(outcome.requestId, employeeWorkspace(env), input.eventId, input.plannedId, input.source, request.sourceRef, input.kind, JSON.stringify(input.proposal), input.original ? JSON.stringify(input.original) : null, who, input.reason, now))
+      .bind(outcome.requestId, employeeWorkspace(env), input.eventId, input.plannedId, input.source, request.sourceRef, input.kind, JSON.stringify(proposal), input.original ? JSON.stringify(input.original) : null, who, input.reason, now))
   }
   await env.CALENDAR_DB.batch(statements)
   return outcome
+}
+
+/** Next cron run: sends the Work Orders log entry of cancels applied while it was down (at most 10 a run). */
+export async function retryUnloggedCancels(env: Env, now = new Date().toISOString()) {
+  if (!approvalOn(env)) return { retried: 0, logged: 0 }
+  const rows = await env.CALENDAR_DB.prepare("SELECT id, request_json FROM unlogged_cancels WHERE status='waiting' ORDER BY created_at LIMIT 10").all<{ id: string; request_json: string }>()
+  let logged = 0
+  for (const row of rows.results) {
+    const request = JSON.parse(row.request_json) as ScheduleRequest; const outcome = await askWorkOrders(env, request)
+    const done = outcome.kind !== 'unreachable'; if (done) logged += 1
+    await env.CALENDAR_DB.batch([
+      env.CALENDAR_DB.prepare(`UPDATE unlogged_cancels SET status=?,attempts=attempts+1,updated_at=? WHERE id=?`).bind(done ? 'logged' : 'waiting', now, row.id),
+      ...(done ? [logStatement(env, { source: request.source, sourceRef: request.sourceRef, kind: 'cancel', eventId: request.boardEventId ?? null, requester: `${request.requester.name ?? ''} <${request.requester.email}>`.trim(), original: request.original, reason: request.reason, result: 'cancel_logged_late', message: 'message' in outcome ? outcome.message : null }, now)] : []),
+    ])
+  }
+  return { retried: rows.results.length, logged }
 }
 
 type PendingRow = { request_id: string; event_id: string | null; planned_id: string; kind: 'book' | 'move' | 'cancel'; source: string; proposed_json: string; requester: string; reason: string; created_at: string }

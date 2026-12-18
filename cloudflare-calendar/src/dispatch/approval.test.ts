@@ -122,20 +122,18 @@ describe('board changes to production jobs', () => {
     expect(asked()[1]).toMatchObject({ kind: 'cancel', reason: 'Duplicate entry' }); expect(count(`SELECT COUNT(*) FROM calendar_events WHERE id='${other.id}'`)).toBe(0)
   })
 
-  it('writes nothing when Work Orders is down or refuses', async () => {
+  it('writes nothing when Work Orders is down or refuses (cancels: see approval-redteam)', async () => {
     const job = await booked()
     env.WORKORDERS = workOrders(() => { throw new Error('connection refused') }) as never
     const down = await dispatch('PUT', `/jobs/${job.id}`, { timing: { date: '2027-03-03', time: 540, minutes: 120 }, reason: 'Material late' })
     expect(down.status).toBe(503); expect(down.body.error).toContain('nothing was saved')
-    const cancel = await dispatch('PUT', `/jobs/${job.id}`, { status: 'Canceled', reason: 'Customer canceled' })
-    expect(cancel.status).toBe(503); expect(String(env.CALENDAR_DB.raw.prepare('SELECT status FROM dispatch_schedule WHERE id=?').get(job.id)!.status)).toBe('Scheduled')
     env.WORKORDERS = workOrders(() => ({ id: null, status: 'refused', message: 'Start date is a Saturday.' })) as never
     const refused = await dispatch('PUT', `/jobs/${job.id}`, { timing: { date: '2027-03-03', time: 540, minutes: 120 }, reason: 'Material late' })
     expect(refused.status).toBe(409); expect(refused.body).toMatchObject({ error: 'Start date is a Saturday.', refused: true })
     env.WORKORDERS = workOrders(() => ({ weird: true })) as never
     expect((await dispatch('POST', '/jobs', install('Reroof X', '2027-03-04', 540, { assignee: 'Crew Z', reason: 'New job' }))).status).toBe(503)
     expect(startOf(job.id)).toBe('2027-03-02T09:00-08:00[America/Los_Angeles]'); expect(count('SELECT COUNT(*) FROM pending_changes')).toBe(0); expect(count('SELECT COUNT(*) FROM calendar_events')).toBe(1)
-    expect(logResults()).toEqual(['unreachable', 'unreachable', 'refused', 'unreachable'])
+    expect(logResults()).toEqual(['unreachable', 'refused', 'unreachable'])
   })
 
   it('refuses a save made on an older copy (409)', async () => {
@@ -277,7 +275,7 @@ describe('CRM writes with the gate on', () => {
 
 describe('tenants without the gate', () => {
   it('book production jobs directly, exactly as before', async () => {
-    for (const on of [makeEnv({ SCHEDULE_APPROVAL: undefined }), makeEnv({ WORKORDERS: undefined })]) {
+    for (const on of [makeEnv({ SCHEDULE_APPROVAL: undefined }), makeEnv({ SCHEDULE_APPROVAL: 'off', WORKORDERS: undefined })]) {
       const made = await dispatch('POST', '/jobs', install('Reroof Lee', '2027-03-02'), on)
       expect(made.status).toBe(201)
       const moved = await dispatch('PUT', `/jobs/${made.body.job.id}`, { timing: { date: '2027-03-03', time: 540, minutes: 120 } }, on)
