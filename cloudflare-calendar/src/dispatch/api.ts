@@ -174,7 +174,7 @@ async function save(request: Request, env: Env, ctx: ExecutionContext, principal
 
   let ok: boolean; const gates: string[] = []
   const wasProduction = approvalOn(env) && before !== null && await productionOf(env, before, row?.description ?? '')
-  const isNowProduction = approvalOn(env) && await productionOf(env, { departmentKey: job.departmentKey, service: afterService(job), acculynxJobId: job.acculynxJobId, assignee: job.assignee ?? before?.assignee ?? '' }, row?.description ?? '')
+  const isNowProduction = approvalOn(env) && await productionOf(env, { departmentKey: job.departmentKey, service: afterService(job), acculynxJobId: job.acculynxJobId, assignee: job.assignee ?? before?.assignee ?? '' }, job.description)
   const gated = wasProduction || isNowProduction
   if (toRequest) {
     // Taking a production job off the schedule frees its crew: a cancel, logged in Work Orders, then applied.

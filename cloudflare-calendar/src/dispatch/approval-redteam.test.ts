@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import worker, { DispatchRpc } from '../worker'
+import worker, { ChatRpc, DispatchRpc } from '../worker'
 import type { Env } from '../tenant'
 import { __resetHubCache } from '../hub'
 import { runAccuLynxSync, type OutboxFn } from '../acculynx-sync'
@@ -181,6 +181,47 @@ describe('schedule approval red team', () => {
     env.WORKORDERS = workOrders() as never
     expect(await retryUnloggedCancels(env)).toEqual({ retried: 1, logged: 1 }); expect(asked()[0]).toMatchObject({ kind: 'cancel', boardEventId: job.id, reason: 'Customer canceled' })
     expect(await retryUnloggedCancels(env)).toEqual({ retried: 0, logged: 0 }); expect(logResults()).toEqual(['unlogged_cancel', 'cancel_logged_late'])
+  })
+
+  // Bypass closure (2026-12-17): every remaining writer of a production booking, one case each.
+  it('BC1 a CRM rename cannot turn a job into production and move it unapproved', async () => {
+    const on = synced(); on.SCHEDULE_APPROVAL = 'off'
+    stub([{ id: 'appt-insp', start: '2027-03-02T17:00:00Z', eventType: 'Appointment', title: 'Jones inspection' }]); await run(on, '2026-12-01T14:00:00Z')
+    on.SCHEDULE_APPROVAL = 'on'; env = on
+    const row = on.CALENDAR_DB.raw.prepare('SELECT id,start_at,end_at,description,revision FROM calendar_events').get() as any
+    on.CALENDAR_DB.raw.prepare("UPDATE calendar_webhook_outbox SET status='delivered'").run()
+    const r = await signed('PUT', row.id, { title: 'Jones re-roof', start: '2027-03-04T09:00-08:00[America/Los_Angeles]', end: '2027-03-04T11:00-08:00[America/Los_Angeles]', calendarId: 'team', description: row.description, revision: row.revision })
+    expect(r.status).toBe(409); expect(r.body.error).toContain('approval_required'); expect(startOf(row.id, on)).toBe(row.start_at)
+    expect(String(on.CALENDAR_DB.raw.prepare('SELECT title FROM calendar_events').get()!.title)).toBe('Jones inspection')
+  })
+
+  it('BC2 a board save that writes the crew-labor marker into the notes is gated', async () => {
+    const r = await dispatch('POST', '/jobs', install('Shed Kim', '2027-03-09', 540, { departmentKey: 'sales', assignee: 'Someone New', notes: 'Calendar: Yard · CrewLabor' }))
+    expect(r.status).toBe(409); expect(r.body.needsReason).toBe(true); expect(count('SELECT COUNT(*) FROM calendar_events')).toBe(0)
+  })
+
+  it('BC3 the AccuLynx sync holds an install on a crew-app crew even when its calendar maps outside operations', async () => {
+    const on = synced({ ACCULYNX_CALENDAR_DEPARTMENTS: JSON.stringify({ 'Other Calendar': 'operations' }), CREW: { catalog: async () => ({ crews: [{ id: 'c-1', name: 'Field Calendar' }] }) } })
+    stub([{ id: 'appt-reroof', start: '2027-03-02T17:00:00Z', eventType: 'Appointment', title: 'Reroof Jones' }]); await run(on, '2026-12-01T14:00:00Z')
+    expect(asked(on)).toHaveLength(1); expect(asked(on)[0]).toMatchObject({ source: 'acculynx', kind: 'book', crew: 'Field Calendar' })
+    expect(count('SELECT COUNT(*) FROM calendar_events', on)).toBe(0); expect(count("SELECT COUNT(*) FROM pending_changes WHERE status='waiting'", on)).toBe(1)
+  })
+
+  it('BC4 email bookings (applied after a Work Orders accept) and email cancels land in the write log; a cancel clears waiting proposals', async () => {
+    const booking = { ref: 'abc123', title: 'Job 1 · Ruiz', location: '12 Oak St', service: 'Installation', date: '2027-03-02', time: 540, minutes: 120, days: 1, assignee: 'Crew B', notes: '', by: 'pm@example.com' }
+    expect(await rpc().bookFromEmail(booking)).toMatchObject({ ok: true, ids: ['mail-abc123-1'] })
+    const held = await dispatch('PUT', '/jobs/mail-abc123-1', { timing: { date: '2027-03-03', time: 540, minutes: 120 }, reason: 'Crew short' })
+    expect(held.status).toBe(202)
+    expect(await rpc().cancelFromEmail('abc123', 'pm@example.com')).toEqual({ canceled: 1 })
+    expect(count("SELECT COUNT(*) FROM pending_changes WHERE status='waiting'")).toBe(0)
+    expect(logResults()).toEqual(['applied_by_workorders', 'waiting', 'cleared', 'applied_immediately'])
+  })
+
+  it('BC5 the chat assistant entrypoint can only file requests', async () => {
+    const chat = new ChatRpc(ctx as never, env as never) as unknown as Record<string, unknown>
+    expect(['bookFromEmail', 'cancelFromEmail', 'applyApprovedChange', 'clearPending', 'scheduleForDays'].filter((name) => name in chat)).toEqual([])
+    expect(await (chat.addRequest as (i: unknown) => Promise<unknown>)({ ref: 'chat-1', title: 'Lee', location: '', service: 'Repair', urgent: false, notes: '', chatUrl: '' })).toEqual({ id: 'chat-chat-1', added: true })
+    expect(count('SELECT COUNT(*) FROM calendar_events')).toBe(0)
   })
 
   it('fails closed when the flag is on but the Work Orders binding is missing', async () => {
