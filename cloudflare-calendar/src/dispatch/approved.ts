@@ -11,8 +11,8 @@ import type { SyncedEvent } from '../acculynx-sync'
 import * as store from './store'
 
 export type ApprovedChange = { requestId: string; boardEventId: string | null; date: string; days: number; time: number | null; minutes: number; assignee: string; service: string }
-type PendingRow = { request_id: string; event_id: string | null; planned_id: string; source: string; kind: string; proposed_json: string; status: 'waiting' | 'applied' | 'cleared' }
-type BoardProposal = Proposal & { job?: store.Saved; changed?: string[]; sync?: { appointmentId: string; fingerprint: string; sourceRef: string; event: SyncedEvent } }
+type PendingRow = { request_id: string; event_id: string | null; planned_id: string; source: string; kind: string; proposed_json: string; status: 'waiting' | 'applied' | 'cleared'; cleared_reason?: string | null }
+type BoardProposal = Proposal & { baseVersion?: string | null; job?: store.Saved; changed?: string[]; sync?: { appointmentId: string; fingerprint: string; sourceRef: string; event: SyncedEvent } }
 
 const REQUEST_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/u
 const EVENT_ID = /^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,191}$/u
@@ -35,15 +35,27 @@ export async function applyApprovedChange(env: Env, c: ApprovedChange): Promise<
   if (!wcprKit(env) || !employeeMode(env)) return fail('dispatch_not_enabled')
   const invalid = valid(c); if (invalid) return fail(invalid)
   const workspaceId = employeeWorkspace(env); const now = new Date().toISOString()
-  let pending = await env.CALENDAR_DB.prepare('SELECT request_id,event_id,planned_id,source,kind,proposed_json,status FROM pending_changes WHERE request_id=?').bind(c.requestId).first<PendingRow>()
+  let pending = await env.CALENDAR_DB.prepare('SELECT request_id,event_id,planned_id,source,kind,proposed_json,status,cleared_reason FROM pending_changes WHERE request_id=?').bind(c.requestId).first<PendingRow>()
   if (pending?.status === 'applied') return { ok: true } // idempotent: the second call changes nothing
-  if (pending?.status === 'cleared') return fail('This request was already cleared on the board; nothing was changed.')
+  if (pending?.status === 'cleared') {
+    if (pending.cleared_reason === 'job_canceled') return fail('job_canceled')
+    if (pending.cleared_reason === 'replaced' || pending.cleared_reason === 'superseded') return fail('stale_proposal')
+    return fail('This request was already cleared on the board; nothing was changed.')
+  }
   const id = pending ? (pending.event_id ?? pending.planned_id) : c.boardEventId
   if (!id) return fail('unknown_request')
   if (pending && c.boardEventId && c.boardEventId !== id) return fail('event_mismatch')
   const row = await store.findScheduled(env, id); const waiting = row ? null : await store.findRequest(env, id)
   const proposal = (pending ? JSON.parse(pending.proposed_json) : {}) as BoardProposal
   if (!row && !waiting && !proposal.job && !proposal.sync) return fail('unknown_request') // nothing to apply it to, and nothing to build it from
+  // A board proposal made on an existing job was made on one version of it: once the board moved past that, it is stale.
+  if (pending?.event_id && (row || waiting)) {
+    const live = row ? store.jobFromRow(row, timezone(env)) : store.jobFromRequest(waiting!)
+    if (live.status === 'Canceled' && pending.kind !== 'book') return fail('job_canceled') // only an approved restore puts a canceled job back
+    if (proposal.baseVersion && proposal.baseVersion !== live.version) return fail('stale_proposal')
+  }
+  if (!pending && (row ? row.status : waiting?.status) === 'Canceled') return fail('job_canceled')
+  if (pending?.event_id && !row && !waiting) return fail('job_canceled') // the job was deleted after the proposal was made
   if (!pending) {
     // Approved somewhere else (no board proposal): record it so it applies once.
     await env.CALENDAR_DB.prepare("INSERT OR IGNORE INTO pending_changes (request_id,workspace_id,event_id,planned_id,source,source_ref,kind,proposed_json,requester,reason,status,created_at) VALUES (?,?,?,?,'external',?,'move',?,'Work Orders','','waiting',?)")

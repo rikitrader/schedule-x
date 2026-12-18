@@ -6,7 +6,7 @@ import { Temporal } from 'temporal-polyfill'
 import type { Env } from './tenant'
 import { employeeWorkspace, serviceName, timezone } from './tenant'
 import { sha256 } from './util'
-import { approvalOn, gate, isProduction, lastDateOf, spanSchedule, type Outcome, type Schedule } from './dispatch/approval'
+import { approvalOn, clearWaiting, gate, isProduction, lastDateOf, logStatement, spanSchedule, type Outcome, type Schedule } from './dispatch/approval'
 import { guessService } from './dispatch/rules'
 
 const ALX = 'https://api.acculynx.com/api/v2'
@@ -107,8 +107,9 @@ export async function planChanges(appointments: Map<string, Appointment>, mappin
   const creates: Array<{ appointmentId: string; event: SyncedEvent; fingerprint: string; eventId?: string }> = []
   const updates: Array<{ appointmentId: string; event: SyncedEvent; fingerprint: string; eventId: string; revision: number; row: MappingRow }> = []
   const conflicts: Array<{ kind: 'update' | 'delete'; appointmentId: string; eventId: string; event?: SyncedEvent; fingerprint?: string; row: MappingRow }> = []
+  const fingerprints = new Map<string, string>() // every fetched appointment's current version
   for (const a of appointments.values()) {
-    const event = toEvent(a, tz, departments); const fingerprint = await sha256(JSON.stringify(event)); const row = byAppointment.get(a.id)
+    const event = toEvent(a, tz, departments); const fingerprint = await sha256(JSON.stringify(event)); const row = byAppointment.get(a.id); fingerprints.set(a.id, fingerprint)
     if (!row) creates.push({ appointmentId: a.id, event, fingerprint })
     else if (row.revision === null) creates.push({ appointmentId: a.id, event, fingerprint, eventId: row.event_id }) // event was deleted in the calendar; AccuLynx still has it
     else if (row.fingerprint !== fingerprint) {
@@ -118,7 +119,7 @@ export async function planChanges(appointments: Map<string, Appointment>, mappin
   }
   const gone = mapping.filter((row) => !appointments.has(row.appointment_id) && inWindows(row.start_date, windows))
   for (const row of gone) if (editedSinceSync(row)) conflicts.push({ kind: 'delete', appointmentId: row.appointment_id, eventId: row.event_id, row })
-  return { creates, updates, deletes: gone.filter((row) => !editedSinceSync(row)), conflicts }
+  return { creates, updates, deletes: gone.filter((row) => !editedSinceSync(row)), conflicts, fingerprints }
 }
 
 export async function runAccuLynxSync(env: Env, outbox: OutboxFn, nowDate = new Date()) {
@@ -187,6 +188,7 @@ export async function runAccuLynxSync(env: Env, outbox: OutboxFn, nowDate = new 
         statements.push(audit('sync.deleted', d.department_key ?? 'general', d.event_id, { title: d.title ?? '', changes: ['Removed in AccuLynx'], before: boardCopy(d) }))
       }
       statements.push(env.CALENDAR_DB.prepare('DELETE FROM acculynx_appointments WHERE appointment_id=?').bind(d.appointment_id))
+      statements.push(...clearWaiting(env, d.event_id, 'job_canceled', now)) // gone from AccuLynx: nothing waiting may bring it back
     }
     for (let i = 0; i < statements.length; i += 60) await env.CALENDAR_DB.batch(statements.slice(i, i + 60))
     const result = { ok: true, ranAt: now, windows: windows.length, fetched: appointments.size, created: plan.creates.length, updated: plan.updates.length, deleted: deletesBlocked ? 0 : plan.deletes.length, conflicts: plan.conflicts.length, deletesBlocked, backfillCursor: nextCursor.toString(), ...(approval ?? {}) }
@@ -238,6 +240,15 @@ export async function holdProduction(env: Env, plan: Plan, deletesBlocked: boole
     if (outcome.kind === 'unreachable') tally.requestFailures += 1; else tally.held += 1
     return false
   }
+  // AccuLynx moved on (a newer version) or back (it matches the board again): an older request still waiting for that
+  // appointment is stale and must never be applied.
+  const open = await env.CALENDAR_DB.prepare("SELECT source_ref, appointment_id, fingerprint, event_id, request_id FROM acculynx_requests WHERE status='waiting' AND fingerprint NOT LIKE 'delete:%' LIMIT 500").all<{ source_ref: string; appointment_id: string; fingerprint: string; event_id: string; request_id: string | null }>()
+  const stale = open.results.filter((row) => plan.fingerprints.has(row.appointment_id) && plan.fingerprints.get(row.appointment_id) !== row.fingerprint)
+  if (stale.length) await env.CALENDAR_DB.batch(stale.flatMap((row) => [
+    env.CALENDAR_DB.prepare("UPDATE acculynx_requests SET status='cleared',updated_at=? WHERE source_ref=? AND status='waiting'").bind(now, row.source_ref),
+    env.CALENDAR_DB.prepare("UPDATE pending_changes SET status='cleared',cleared_reason='superseded',cleared_at=? WHERE request_id=? AND status='waiting'").bind(now, row.request_id ?? ''),
+    logStatement(env, { source: 'acculynx', sourceRef: row.source_ref, eventId: row.event_id, requester: 'AccuLynx sync', result: 'cleared', requestId: row.request_id, message: 'superseded' }, now),
+  ]))
   const creates: Plan['creates'] = []
   for (const c of plan.creates) {
     if (c.event.start.slice(0, 10) < today || !productionEvent(c.event)) { creates.push(c); continue }
