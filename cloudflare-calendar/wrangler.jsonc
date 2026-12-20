@@ -41,8 +41,8 @@
     "CRM_WEBHOOK_URL": "https://crm.mipolitico.com/api/integrations/calendar/webhook",
     "HUB_PROJECT": "mipolitico",
     "HUB_LOGIN_URL": "https://hub.mipolitico.com/login?next=/go/calendar",
-    // "false": hub sign-in works and the shared admin password stays as a fallback. Set "true" once hub SSO is verified.
-    "HUB_REQUIRED": "false"
+    // The hub is the only sign-in, to view or to edit; the shared admin password is refused.
+    "HUB_REQUIRED": "true"
   },
   "observability": {
     "enabled": true,
