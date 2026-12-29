@@ -128,8 +128,8 @@ export async function boardVersion(env: Env, id: string | null) {
 }
 
 /** Statements that stop every proposal still waiting for one job (and the sync's record of it), with the reason why. */
-export function clearWaiting(env: Env, id: string, reason: 'replaced' | 'superseded' | 'job_canceled', now: string, keep: string | null = null) {
-  const open = "workspace_id=? AND status='waiting' AND COALESCE(event_id, planned_id)=? AND request_id<>?"; const values = [employeeWorkspace(env), id, keep ?? '']
+export function clearWaiting(env: Env, id: string, reason: 'replaced' | 'superseded' | 'job_canceled', now: string, keep: string | null = null, when: { sql: string; values: unknown[] } = { sql: '1=1', values: [] }) {
+  const open = `workspace_id=? AND status='waiting' AND COALESCE(event_id, planned_id)=? AND request_id<>? AND (${when.sql})`; const values = [employeeWorkspace(env), id, keep ?? '', ...when.values]
   return [
     env.CALENDAR_DB.prepare(`UPDATE acculynx_requests SET status='cleared',updated_at=? WHERE status='waiting' AND request_id IN (SELECT request_id FROM pending_changes WHERE ${open})`).bind(now, ...values),
     env.CALENDAR_DB.prepare(`INSERT INTO schedule_write_log (id,created_at,source,event_id,requester,result,request_id,message) SELECT lower(hex(randomblob(16))),?,source,?,'calendar','cleared',request_id,? FROM pending_changes WHERE ${open}`).bind(now, id, reason, ...values),

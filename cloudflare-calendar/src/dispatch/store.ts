@@ -44,9 +44,10 @@ const marks = (values: unknown[]) => values.map(() => '?').join(',')
 const isoDay = (epoch: number) => new Date(epoch * 1000).toISOString().slice(0, 10)
 
 /** Jobs touching [from, to) (epoch seconds), canceled ones included so they can be found and restored. */
+export const SCHEDULE_LIMIT = 2000
 export async function scheduleBetween(env: Env, departments: string[], from: number, to: number) {
   if (!departments.length) return []
-  const rows = await env.CALENDAR_DB.prepare(`SELECT * FROM dispatch_schedule WHERE workspace_id=? AND department_key IN (${marks(departments)}) AND start_at>=? AND start_at<? AND start_ts<? AND end_ts>? ORDER BY start_ts, title LIMIT 2000`)
+  const rows = await env.CALENDAR_DB.prepare(`SELECT * FROM dispatch_schedule WHERE workspace_id=? AND department_key IN (${marks(departments)}) AND start_at>=? AND start_at<? AND start_ts<? AND end_ts>? ORDER BY start_ts, title LIMIT ${SCHEDULE_LIMIT + 1}`)
     .bind(employeeWorkspace(env), ...departments, isoDay(from - LOOKBACK), isoDay(to + 2 * 86400), to, from).all<ScheduleRow>()
   return rows.results
 }
@@ -107,24 +108,33 @@ export function allDaySlot(env: Env, date: string, days: number): Slot {
 }
 
 type Condition = { sql: string; values: unknown[] }
+// Dispatch-only edits (e.g. crew reassignment) do not increment the calendar revision.
+export function unchanged(env: Env, row: ScheduleRow): Condition {
+  return {
+    sql: `EXISTS (SELECT 1 FROM dispatch_schedule WHERE workspace_id=? AND id=? AND revision=? AND updated_at=?
+      AND status=? AND assignee=? AND service IS ? AND acculynx_job_id IS ? AND closeout_json=? AND notes=? AND urgent=? AND material_check IS ?)`,
+    values: [employeeWorkspace(env), row.id, row.revision, row.updated_at, row.status, row.assignee, row.service, row.acculynx_job_id, row.closeout_json, row.notes, row.urgent, row.material_check],
+  }
+}
 export const ALWAYS: Condition = { sql: '1=1', values: [] }
 /** The view's assignee as an assigneeKey(): trimmed, runs of spaces folded, ASCII lowercase. */
 export const ASSIGNEE_SQL = "lower(replace(replace(replace(trim(s.assignee), '    ', ' '), '  ', ' '), '  ', ' '))"
 // The travel gap is between two timed jobs. An all-day entry ends at midnight, so the next morning is free for the same crew.
-const overlap = (env: Env, id: string, assignee: string, slot: { startTs: number; endTs: number; allDay?: boolean }): Condition => {
+const overlap = (env: Env, id: string | string[], assignee: string, slot: { startTs: number; endTs: number; allDay?: boolean }): Condition => {
+ const excluded = Array.isArray(id) ? id : [id]
  const gap = slot.allDay ? '0' : `(CASE WHEN s.is_all_day=1 THEN 0 ELSE ${BUFFER_MINUTES * 60} END)`
  return {
-  sql: `SELECT %s FROM dispatch_schedule s WHERE s.workspace_id=? AND s.id<>? AND ${ASSIGNEE_SQL}=? AND s.status<>'Canceled' AND s.start_at>=? AND s.start_ts<?+${gap} AND s.end_ts>?-${gap}`,
-  values: [employeeWorkspace(env), id, assigneeKey(assignee), isoDay(slot.startTs - LOOKBACK), slot.endTs, slot.startTs],
+  sql: `SELECT %s FROM dispatch_schedule s WHERE s.workspace_id=? AND s.id NOT IN (${excluded.map(() => '?').join(',')}) AND ${ASSIGNEE_SQL}=? AND s.status<>'Canceled' AND s.start_at>=? AND s.start_ts<?+${gap} AND s.end_ts>?-${gap}`,
+  values: [employeeWorkspace(env), ...excluded, assigneeKey(assignee), isoDay(slot.startTs - LOOKBACK), slot.endTs, slot.startTs],
  }
 }
-export function slotFree(env: Env, id: string, assignee: string, slot: { startTs: number; endTs: number; allDay?: boolean } | null): Condition {
+export function slotFree(env: Env, id: string | string[], assignee: string, slot: { startTs: number; endTs: number; allDay?: boolean } | null): Condition {
   if (!slot || !assigneeKey(assignee)) return ALWAYS
   const clash = overlap(env, id, assignee, slot); return { sql: `NOT EXISTS (${clash.sql.replace('%s', '1')})`, values: clash.values }
 }
 
 /** Why a save was refused; a job in a department the caller cannot see stays anonymous. */
-export async function clashMessage(env: Env, id: string, assignee: string, slot: { startTs: number; endTs: number; allDay?: boolean }, visible: (department: string) => boolean) {
+export async function clashMessage(env: Env, id: string | string[], assignee: string, slot: { startTs: number; endTs: number; allDay?: boolean }, visible: (department: string) => boolean) {
   const clash = overlap(env, id, assignee, slot)
   const row = await env.CALENDAR_DB.prepare(`${clash.sql.replace('%s', '*')} ORDER BY s.start_ts LIMIT 1`).bind(...clash.values).first<ScheduleRow>(); if (!row) return null
   const job = jobFromRow(row, timezone(env)); const when = job.allDay ? `all day ${shortDate(job.date)}` : `${shortDate(job.date)}, ${clock(job.time)} to ${clock((job.time + job.minutes) % 1440)}`

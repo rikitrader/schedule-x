@@ -13,9 +13,14 @@ export async function api<T>(path: string, method = 'GET', body?: unknown): Prom
   catch { throw new ApiError('No connection. Check your signal and try again.', 0) }
   // A signed-out GET answers with a redirect to the hub.
   if (response.type === 'opaqueredirect' || response.status === 401) throw new ApiError('You have been signed out.', 401)
-  if (response.status === 204) return undefined as T
-  const data = await response.json().catch(() => ({})) as { error?: string; duplicate?: string; offDay?: string; needsReason?: boolean }
-  if (!response.ok) throw new ApiError(data.error || 'Something went wrong. Try again.', response.status, data.duplicate, data.offDay, data.needsReason === true)
+  if (response.status === 204 && method === 'DELETE') return undefined as T
+  const data = await response.json().catch(() => null) as { job?: Job; pending?: { requestId?: string }; error?: string; duplicate?: string; offDay?: string; needsReason?: boolean }
+  if (!response.ok) throw new ApiError(data?.error || 'Something went wrong. Try again.', response.status, data?.duplicate, data?.offDay, data?.needsReason === true)
+  const save = method !== 'GET' && path.startsWith('/api/dispatch/jobs')
+  if (!data || typeof data !== 'object' || Array.isArray(data) ||
+      (save && !(response.status === 202 ? data.pending?.requestId : data.job?.id))) {
+    throw new ApiError(save ? 'Could not confirm the save. Check the board before trying again.' : 'Could not confirm the calendar response. Please refresh.', response.status)
+  }
   return data as T
 }
 

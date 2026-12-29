@@ -451,3 +451,21 @@ describe('tenants without the gate', () => {
     expect(asked(makeEnv({ SCHEDULE_APPROVAL: undefined }))).toHaveLength(0)
   })
 })
+
+it.each([false, true])('requires fresh confirmation when approved duration changes (all day %s)', async (allDay) => {
+  const date = '2027-03-02'
+  const job = await booked(env, { status: 'Confirmed', ...(allDay ? { timing: { date, time: null } } : {}) })
+  const status = () => env.CALENDAR_DB.raw.prepare('SELECT status FROM dispatch_jobs WHERE id=?').get(job.id)?.status
+  expect(status()).toBe('Confirmed')
+  expect(await rpc().applyApprovedChange({ requestId: 'duration1', boardEventId: job.id, date, days: allDay ? 2 : 1, time: allDay ? null : 540, minutes: allDay ? 0 : 180, assignee: 'Crew A', service: 'Installation' })).toMatchObject({ ok: true })
+  expect(status()).toBe('Scheduled')
+})
+
+it('refuses a conflicting move even when the original job was written in the same millisecond', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] })
+  const { id } = await booked()
+  await booked(env, { timing: { date: '2027-03-03', time: 540, minutes: 120 } })
+  const result = await rpc().applyApprovedChange({ requestId: 'collision1', boardEventId: id, date: '2027-03-03', days: 1, time: 540, minutes: 120, assignee: 'Crew A', service: 'Installation' })
+  expect(result.ok).toBe(false)
+  expect(count("SELECT COUNT(*) FROM pending_changes WHERE status='applied'")).toBe(0)
+})

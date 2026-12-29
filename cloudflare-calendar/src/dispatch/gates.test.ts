@@ -6,7 +6,7 @@ import { __resetHubCache } from '../hub'
 import { runAccuLynxSync, type OutboxFn } from '../acculynx-sync'
 import { calendarSchema, createD1 } from '../test/d1'
 import { sha256 } from '../util'
-import { bookFromEmail, cancelFromEmail, scheduleForDays, type EmailBooking } from './email-booking'
+import { bookFromEmail, cancelFromEmail, takeOff, scheduleForDays, type EmailBooking } from './email-booking'
 import { nextOpening, redactMoney } from './rules'
 import { holidaysIn, offDayReason, workingDays } from './work-calendar'
 
@@ -271,4 +271,80 @@ describe('CRM writes to the board', () => {
     const stuck = (minutes: number) => env.CALENDAR_DB.raw.prepare("UPDATE calendar_webhook_outbox SET status='delivering',updated_at=? WHERE event_id=?").run(new Date(Date.now() - minutes * 60_000).toISOString(), first.id)
     stuck(5); await drainWebhookOutbox(on); expect(got).toHaveLength(0); stuck(16); await drainWebhookOutbox(on); expect(got).toHaveLength(1); expect(count("SELECT COUNT(*) FROM calendar_webhook_outbox WHERE status='delivered'")).toBe(1)
   })
+})
+
+it('distinguishes references sharing a prefix when checking crew availability', async () => {
+  expect((await bookFromEmail(env, { ...mail, ref: mail.ref + '-extra' })).ok).toBe(true)
+  expect((await bookFromEmail(env, mail)).ok).toBe(false)
+  expect(count('SELECT COUNT(*) FROM calendar_events')).toBe(3)
+})
+
+it('does not schedule email work past midnight', async () => {
+  expect(await bookFromEmail(env, { ...mail, time: 1380 })).toMatchObject({ ok: false })
+  expect(count('SELECT COUNT(*) FROM calendar_events')).toBe(0)
+  expect((await bookFromEmail(env, { ...mail, time: 1380, minutes: 60 })).ok).toBe(true)
+})
+
+it('rejects impossible email dates with the documented error', async () => {
+  await expect(bookFromEmail(env, { ...mail, date: '2027-02-29' })).rejects.toThrow('bad_date')
+})
+
+it('supports the Work Orders 31-day lookahead and rejects reversed removals before writing', async () => {
+  await expect(scheduleForDays(env, '2027-03-01', '2027-03-31')).resolves.toEqual([])
+  await expect(scheduleForDays(env, '2027-03-01', '2027-04-01')).resolves.toEqual([])
+  await expect(scheduleForDays(env, '2027-03-01', '2027-04-02')).rejects.toThrow('bad_range')
+  await expect(takeOff(env, { ids: ['one'], from: '2027-03-02', to: '2027-03-01', by: mail.by })).rejects.toThrow('bad_range')
+})
+
+it('rolls back a cancellation if its audit record cannot be saved', async () => {
+  await bookFromEmail(env, mail)
+  env.CALENDAR_DB.raw.exec("CREATE TRIGGER stop_log BEFORE INSERT ON calendar_audit_log BEGIN SELECT RAISE(ABORT, 'audit offline'); END")
+  await expect(cancelFromEmail(env, mail.ref, mail.by)).rejects.toThrow('audit offline')
+  expect(count("SELECT COUNT(*) FROM dispatch_jobs WHERE status='Canceled'")).toBe(0)
+})
+
+it('does not drop a concurrently edited day when shortening a booking', async () => {
+  await bookFromEmail(env, mail)
+  const batch = env.CALENDAR_DB.batch.bind(env.CALENDAR_DB)
+  env.CALENDAR_DB.batch = (async (statements: D1PreparedStatement[]) => {
+    env.CALENDAR_DB.raw.exec("UPDATE calendar_events SET revision=revision+1 WHERE id='mail-cal-gate01-3'")
+    return batch(statements as never)
+  }) as typeof env.CALENDAR_DB.batch
+  expect((await bookFromEmail(env, { ...mail, days: 1 })).ok).toBe(false)
+  expect(count("SELECT COUNT(*) FROM dispatch_jobs WHERE status='Canceled'")).toBe(0)
+})
+
+it.each(['crew', 'email'])('refuses a stale %s cancellation without logging a success', async source => {
+  await bookFromEmail(env, mail)
+  const batch = env.CALENDAR_DB.batch.bind(env.CALENDAR_DB)
+  env.CALENDAR_DB.batch = (async (statements: D1PreparedStatement[]) => {
+    env.CALENDAR_DB.raw.exec("UPDATE dispatch_jobs SET assignee='Crew B' WHERE id='mail-cal-gate01-1'")
+    return batch(statements as never)
+  }) as typeof env.CALENDAR_DB.batch
+  const result = source === 'crew'
+    ? takeOff(env, { ids: ['mail-cal-gate01-1'], from: mail.date, to: mail.date, by: mail.by })
+    : cancelFromEmail(env, mail.ref, mail.by)
+  await expect(result).rejects.toThrow('board_changed')
+  expect(count("SELECT COUNT(*) FROM dispatch_jobs WHERE status='Canceled'")).toBe(0)
+  expect(count("SELECT COUNT(*) FROM calendar_audit_log WHERE action='job.updated'")).toBe(0)
+})
+
+it('returns every booked day in a busy month', async () => {
+  env.CALENDAR_DB.raw.prepare(`INSERT INTO calendar_events (workspace_id,id,title,start_at,end_at,is_all_day,calendar_id,description,location,department_key)
+    WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<301)
+    SELECT ?, 'entry-'||i, 'Job', '2027-03-02','2027-03-03',1,'team','','','operations' FROM n`).run(WS)
+  expect(await scheduleForDays(env, '2027-03-01', '2027-03-31')).toHaveLength(301)
+  env.CALENDAR_DB.raw.prepare(`INSERT INTO calendar_events (workspace_id,id,title,start_at,end_at,is_all_day,calendar_id,description,location,department_key)
+    WITH RECURSIVE n(i) AS (SELECT 302 UNION ALL SELECT i+1 FROM n WHERE i<2001)
+    SELECT ?, 'entry-'||i, 'Job', '2027-03-02','2027-03-03',1,'team','','','operations' FROM n`).run(WS)
+  await expect(scheduleForDays(env, '2027-03-01', '2027-03-31')).rejects.toThrow('schedule_too_large')
+  expect((await call('/api/dispatch/board?from=2027-03-01&to=2027-03-31', 'GET', undefined, { cookie: 'hub_session=office' })).status).toBe(422)
+})
+
+it('rejects oversized replacements and removals without partial work', async () => {
+  const ids = Array.from({ length: 61 }, (_, i) => 'entry-' + i)
+  await expect(bookFromEmail(env, { ...mail, replaces: ids.slice(0, 15) })).rejects.toThrow('bad_replacements')
+  await expect(takeOff(env, { ids, from: mail.date, to: mail.date, by: mail.by })).rejects.toThrow('bad_ids')
+  expect(count('SELECT COUNT(*) FROM calendar_events')).toBe(0)
+  expect(count('SELECT COUNT(*) FROM calendar_audit_log')).toBe(0)
 })

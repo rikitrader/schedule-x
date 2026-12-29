@@ -281,6 +281,7 @@ async function board(url: URL, env: Env, principal: Principal) {
   const until = epoch(Temporal.PlainDate.from(to).add({ days: 1 }).toString()); if (until - epoch(from) > 62 * 86400) throw new ClientError('Pick a range under two months.')
   const departments = [...principal.roles.keys()]
   const [rows, waiting, crews] = await Promise.all([store.scheduleBetween(env, departments, epoch(from), until), store.openRequests(env, departments), store.assignees(env)])
+  if (rows.length > store.SCHEDULE_LIMIT) return error('Too many jobs to display. Select a shorter date range.', 422)
   const requests = waiting.map(store.jobFromRequest); const now = Math.floor(Date.now() / 1000); const busy = new Map<string, Promise<Busy[]>>()
   for (const job of requests) {
     if (!job.assignee) continue

@@ -28,6 +28,7 @@ function fill(id: string, all: string, values: Array<[string, string]>) {
 let loadedView = ''; let failed = ''
 const viewKey = () => { const view = period(mode, day); return `${view.from}:${view.to}` }
 function boardNote(message: string, retry?: () => void) {
+  $('side').replaceChildren(); $('badge').hidden = true
   const board = $('board'); board.className = 'grid'; board.innerHTML = `<p class="board-note" role="status">${esc(message)}</p>`; $('stats').textContent = ''; $('legend').innerHTML = ''
   if (retry) { const button = document.createElement('button'); button.type = 'button'; button.textContent = 'Try again'; button.onclick = retry; board.firstElementChild!.insertAdjacentElement('beforeend', button) }
 }
@@ -57,9 +58,12 @@ async function load() {
   try {
     const data = await api<{ jobs: Job[]; requests: Job[]; crews: string[]; pending?: PendingView[]; missing?: Array<{ date: string; title: string; message: string }> }>(`/api/dispatch/board?from=${view.from}&to=${view.to}`)
     if (turn !== loading) return // a newer view was asked for while this one was on its way
+    if (![data.jobs, data.requests, data.crews, data.pending ?? [], data.missing ?? []].every(Array.isArray)) throw new Error('Incomplete schedule. Please retry.')
     loadedView = `${view.from}:${view.to}`; failed = ''
     ;({ jobs, requests, crews } = data); pending = data.pending ?? []; fill('crew', 'All crews', [...crews.map((name): [string, string] => [name, name]), [UNASSIGNED, 'Unassigned']]); notice(missingText(data.missing ?? [])); render()
-  } catch (caught) { if (turn !== loading) return; failed = (caught as Error).message; render(); notice((caught as Error).message, caught instanceof ApiError && caught.status === 401) }
+  } catch (caught) { if (turn !== loading) return
+    loadedView = ''; jobs = []; requests = []; crews = []; pending = []
+    failed = (caught as Error).message; render(); notice((caught as Error).message, caught instanceof ApiError && caught.status === 401) }
 }
 function go(nextDay: string, nextMode = mode) { day = nextDay; mode = nextMode; failed = ''; render(); void load() }
 
@@ -67,7 +71,7 @@ function open(job: Job | null, prefill?: Prefill) { jobDialog(ctx(), job, prefil
 async function onSaved(saved: Job | null, openJob?: string) {
   if (saved && !saved.request) { const view = period(mode, day); if (saved.date > addDays(view.from, view.days - 1) || saved.lastDate < view.from) day = saved.date }
   await load()
-  if (openJob) {
+  if (openJob && loadedView === viewKey()) {
     const found = [...requests, ...jobs].find((job) => job.id === openJob); if (found) return open(found)
     toast('That job is on another day. Search for it in Month view.')
   }

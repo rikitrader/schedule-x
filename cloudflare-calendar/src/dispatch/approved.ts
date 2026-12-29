@@ -5,7 +5,7 @@
 import { Temporal } from 'temporal-polyfill'
 import { employeeMode, employeeWorkspace, timezone, wcprKit, type Env } from '../tenant'
 import { ClientError } from '../util'
-import { crLabel, logStatement, type Proposal } from './approval'
+import { crLabel, scheduleOf, logStatement, type Proposal } from './approval'
 import { SERVICES, cleanAssignee, clock, guessService, shortDate, type Service } from './rules'
 import type { SyncedEvent } from '../acculynx-sync'
 import * as store from './store'
@@ -77,7 +77,10 @@ export async function applyApprovedChange(env: Env, c: ApprovedChange): Promise<
   job.assignee = derived !== null && assignee === derived ? null : assignee
   if (job.status === 'Canceled') job.status = 'Scheduled' // an approved booking or move puts the job back on
   // "Confirmed" was the customer's yes to the old day.
-  if (current && job.status === 'Confirmed' && (current.date !== c.date || (current.allDay ? null : current.time) !== c.time)) job.status = 'Scheduled'
+  if (current && job.status === 'Confirmed') {
+    const prior = scheduleOf(current)
+    if (prior.date !== c.date || prior.time !== c.time || prior.days !== c.days || (c.time !== null && prior.minutes !== c.minutes)) job.status = 'Scheduled'
+  }
   let slot: store.Slot
   try { slot = c.time === null ? store.allDaySlot(env, c.date, c.days) : store.slotFor(env, c.date, c.time, c.minutes) }
   catch (caught) { if (caught instanceof ClientError) return fail(caught.message); throw caught }
@@ -87,13 +90,15 @@ export async function applyApprovedChange(env: Env, c: ApprovedChange): Promise<
   // job landed, then the audit rows. A second or concurrent call finds it claimed or applied and writes nothing.
   const token = crypto.randomUUID()
   const live: store.Condition = { sql: "EXISTS (SELECT 1 FROM pending_changes WHERE request_id=? AND apply_token=? AND status='waiting')", values: [c.requestId, token] }
-  const base = store.slotFree(env, id, assignee, slot); const free = { sql: `(${live.sql}) AND (${base.sql})`, values: [...live.values, ...base.values] }
-  const writes = row ? store.updateStatements(env, row, job, slot, free, now) : store.createStatements(env, job, slot, free, now)
+  const base = store.slotFree(env, id, assignee, slot)
+  const snapshot = row ? store.unchanged(env, row) : store.ALWAYS
+  const writes = row ? store.updateStatements(env, row, job, slot, live, now) : store.createStatements(env, job, slot, live, now)
   const applied: store.Condition = { sql: "EXISTS (SELECT 1 FROM pending_changes WHERE request_id=? AND apply_token=? AND status='applied')", values: [c.requestId, token] }
   const label = crLabel(c.requestId)
   const when = `${shortDate(c.date)}${c.time === null ? `, all day${c.days > 1 ? ` (${c.days} days)` : ''}` : `, ${clock(c.time)}`}`
   const statements = [
-    env.CALENDAR_DB.prepare("UPDATE pending_changes SET apply_token=? WHERE request_id=? AND status='waiting'").bind(token, c.requestId),
+    env.CALENDAR_DB.prepare(`UPDATE pending_changes SET apply_token=? WHERE request_id=? AND status='waiting' AND (${snapshot.sql}) AND (${base.sql})`)
+      .bind(token, c.requestId, ...snapshot.values, ...base.values),
     ...writes,
     env.CALENDAR_DB.prepare("UPDATE pending_changes SET status='applied',cleared_at=? WHERE request_id=? AND apply_token=? AND status='waiting' AND EXISTS (SELECT 1 FROM dispatch_jobs WHERE workspace_id=? AND id=? AND updated_at=?)").bind(now, c.requestId, token, workspaceId, id, now),
     env.CALENDAR_DB.prepare(`INSERT INTO calendar_audit_log (id, actor, action, department_key, target, detail_json, created_at) SELECT ?,?,?,?,?,?,? WHERE ${applied.sql}`)
