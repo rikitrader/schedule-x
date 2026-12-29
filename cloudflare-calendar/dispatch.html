@@ -21,7 +21,7 @@
         <a id="admin-link" href="/admin" hidden>Admin</a>
         <a id="hub-link" href="/">Hub</a>
       </span>
-      <button type="button" class="primary" id="new-job"><svg class="wcpr-icon" aria-hidden="true"><use href="/brand/icons.svg#i-plus"/></svg><span>New job</span></button>
+      <button type="button" class="primary" id="new-job" disabled><svg class="wcpr-icon" aria-hidden="true"><use href="/brand/icons.svg#i-plus"/></svg><span>New job</span></button>
     </header>
 
     <main>
@@ -32,10 +32,11 @@
           <p class="muted" id="stats" aria-live="polite">Loading…</p>
         </div>
         <div class="filters">
-          <label class="search"><span class="sr">Search jobs or cities</span><svg class="wcpr-icon" aria-hidden="true"><use href="/brand/icons.svg#i-search"/></svg><input id="find" type="search" placeholder="Search jobs or cities" autocomplete="off" /></label>
+          <label class="search"><span class="sr">Search jobs or cities</span><svg class="wcpr-icon" aria-hidden="true"><use href="/brand/icons.svg#i-search"/></svg><input id="find" type="search" placeholder="Search all dates" autocomplete="off" /></label>
           <label><span class="sr">Service</span><select id="service"></select></label>
           <label><span class="sr">Crew</span><select id="crew"></select></label>
           <label id="department-filter" hidden><span class="sr">Department</span><select id="department"></select></label>
+          <label class="check show-canceled"><input id="canceled" type="checkbox" /> Show canceled</label>
         </div>
       </div>
 
@@ -52,6 +53,7 @@
               <button type="button" data-mode="Day">Day</button><button type="button" data-mode="Week">Week</button><button type="button" data-mode="Month">Month</button>
             </div>
           </div>
+          <div id="found" class="found" role="region" aria-label="Search results on other dates" aria-live="polite" hidden></div>
           <div id="board" class="grid" tabindex="-1"></div>
           <footer class="legend" id="legend"></footer>
         </section>

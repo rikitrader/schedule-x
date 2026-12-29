@@ -41,6 +41,8 @@ export interface Env {
   ACCULYNX_API_KEY?: string
   // Secret JSON {"<AccuLynx calendar name>": "<department key>"}; kept out of git because calendar names are staff names.
   ACCULYNX_CALENDAR_DEPARTMENTS?: string
+  // "on" deletes CRM request records older than 30 days (request-log.ts). Not set anywhere: turning it on needs the owner's yes.
+  PRUNE_REQUEST_LOG?: string
 }
 
 // Webhook destinations are pinned to this allowlist so a config typo can never ship events to another project's CRM.

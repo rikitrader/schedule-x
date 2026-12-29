@@ -128,8 +128,8 @@ export async function boardVersion(env: Env, id: string | null) {
 }
 
 /** Statements that stop every proposal still waiting for one job (and the sync's record of it), with the reason why. */
-export function clearWaiting(env: Env, id: string, reason: 'replaced' | 'superseded' | 'job_canceled', now: string, keep: string | null = null) {
-  const open = "workspace_id=? AND status='waiting' AND COALESCE(event_id, planned_id)=? AND request_id<>?"; const values = [employeeWorkspace(env), id, keep ?? '']
+export function clearWaiting(env: Env, id: string, reason: 'replaced' | 'superseded' | 'job_canceled', now: string, keep: string | null = null, when: { sql: string; values: unknown[] } = { sql: '1=1', values: [] }) {
+  const open = `workspace_id=? AND status='waiting' AND COALESCE(event_id, planned_id)=? AND request_id<>? AND (${when.sql})`; const values = [employeeWorkspace(env), id, keep ?? '', ...when.values]
   return [
     env.CALENDAR_DB.prepare(`UPDATE acculynx_requests SET status='cleared',updated_at=? WHERE status='waiting' AND request_id IN (SELECT request_id FROM pending_changes WHERE ${open})`).bind(now, ...values),
     env.CALENDAR_DB.prepare(`INSERT INTO schedule_write_log (id,created_at,source,event_id,requester,result,request_id,message) SELECT lower(hex(randomblob(16))),?,source,?,'calendar','cleared',request_id,? FROM pending_changes WHERE ${open}`).bind(now, id, reason, ...values),
@@ -186,7 +186,7 @@ export async function retryUnloggedCancels(env: Env, now = new Date().toISOStrin
 type PendingRow = { request_id: string; event_id: string | null; planned_id: string; kind: 'book' | 'move' | 'cancel'; source: string; proposed_json: string; requester: string; reason: string; created_at: string }
 /** Proposals still waiting, as the board draws them (only departments the caller can see). */
 export async function openProposals(env: Env, visible: (department: string) => boolean): Promise<PendingView[]> {
-  const rows = await env.CALENDAR_DB.prepare("SELECT request_id,event_id,planned_id,kind,source,proposed_json,requester,reason,created_at FROM pending_changes WHERE workspace_id=? AND status='waiting' ORDER BY created_at LIMIT 300").bind(employeeWorkspace(env)).all<PendingRow>()
+  const rows = await env.CALENDAR_DB.prepare("SELECT request_id,event_id,planned_id,kind,source,proposed_json,requester,reason,created_at FROM pending_changes WHERE workspace_id=? AND status='waiting' ORDER BY created_at").bind(employeeWorkspace(env)).all<PendingRow>()
   const out: PendingView[] = []
   for (const row of rows.results) {
     const view = (JSON.parse(row.proposed_json) as Proposal).view; if (!view || !visible(view.departmentKey)) continue

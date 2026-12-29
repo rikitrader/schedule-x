@@ -1,4 +1,4 @@
-import { api, openPanel, panelError, type Draft } from './client'
+import { api, holdText, openPanel, panelError, type Draft } from './client'
 import { clock, cityOf, shortDate, type Job } from './rules'
 import { systemsHtml, type Systems } from './systems'
 import { esc, icon } from './view'
@@ -20,6 +20,7 @@ export function messagePanel(open: OpenJob) {
   const root = openPanel('Draft from a message', `<p class="muted">Paste a text, DM or email from a customer. The assistant fills in a request for you to check. Nothing is saved until you press Add.</p>
     <form id="message-form"><label>Customer message<textarea name="message" rows="8" maxlength="4000" required></textarea></label><div class="actions"><button class="primary">Draft request</button></div></form>`)
   const form = root.querySelector<HTMLFormElement>('form')!; const button = form.querySelector('button')!
+  holdText(() => (form.elements.namedItem('message') as HTMLTextAreaElement).value.trim() !== '')
   form.onsubmit = async (event) => {
     event.preventDefault(); panelError(''); button.disabled = true; button.textContent = 'Reading…'
     try {

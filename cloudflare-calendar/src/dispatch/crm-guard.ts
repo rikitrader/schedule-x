@@ -5,6 +5,7 @@
 // is kept and a conflict row goes to the audit log. A CRM move into a crew's taken slot is refused like any other.
 import { Temporal } from 'temporal-polyfill'
 import { toZoned } from '../event-time'
+import { deletedHere } from '../tombstone'
 import { crmHost, timezone, type Env } from '../tenant'
 import { approvalOn, clearForCanceled, crLabel, fnv, gate, isProduction, lastDateOf, logStatement, productionCrew, scheduleOf, spanSchedule, type Schedule } from './approval'
 import { guessService, type Job } from './rules'
@@ -64,6 +65,7 @@ export async function crmPut(env: Env, workspaceId: string, id: string, input: I
     await logStatement(env, { source: 'api', kind: 'book', eventId: id, requester: 'CRM', proposed: after, result: 'refused', message: 'production booking from the CRM' }, now).run()
     return { status: 409, body: { error: 'approval_required: book production jobs on the board' } }
   }
+  if (!current && await deletedHere(env, workspaceId, id, revision)) return { status: 200, body: { conflict: true } }
   if (!current) {
     await env.CALENDAR_DB.batch([
       env.CALENDAR_DB.prepare(`INSERT OR IGNORE INTO calendar_events (workspace_id,id,title,start_at,end_at,is_all_day,calendar_id,description,location,source,revision,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,'crm',?,?,?)`).bind(workspaceId, id, input.title, input.start, input.end, input.isAllDay ? 1 : 0, input.calendarId ?? 'public', input.description ?? '', input.location ?? '', revision, now, now),
@@ -80,7 +82,15 @@ export async function crmPut(env: Env, workspaceId: string, id: string, input: I
   // The CRM's reconcile sends every event again, three times a day. The same copy is not an edit: writing it would stamp
   // updated_at, and the AccuLynx sync would take the entry for hand-edited and ignore AccuLynx from then on.
   if (input.title === current.title && input.start === current.start_at && input.end === current.end_at && (input.isAllDay ? 1 : 0) === current.is_all_day && (input.location ?? '') === current.location && (input.description ?? '') === current.description) {
-    if (revision > current.revision) await env.CALENDAR_DB.prepare('UPDATE calendar_events SET revision=? WHERE workspace_id=? AND id=? AND revision=?').bind(revision, workspaceId, id, current.revision).run()
+    if (revision > current.revision) {
+      // The number is part of the job's version. Nobody changed the job, so a change waiting for approval stays good for it.
+      const row = await store.findScheduled(env, id); const statements = [env.CALENDAR_DB.prepare('UPDATE calendar_events SET revision=? WHERE workspace_id=? AND id=? AND revision=?').bind(revision, workspaceId, id, current.revision)]
+      if (row?.revision === current.revision) {
+        const same = store.unchanged(env, { ...row, revision }); const tz = timezone(env)
+        statements.push(env.CALENDAR_DB.prepare(`UPDATE pending_changes SET proposed_json=json_set(proposed_json,'$.baseVersion',?) WHERE workspace_id=? AND event_id=? AND status='waiting' AND json_extract(proposed_json,'$.baseVersion')=? AND ${same.sql}`).bind(store.jobFromRow({ ...row, revision }, tz).version, workspaceId, id, store.jobFromRow(row, tz).version, ...same.values))
+      }
+      await env.CALENDAR_DB.batch(statements)
+    }
     return { status: 200, body: null }
   }
   const scheduled = await store.findScheduled(env, id); const tz = timezone(env)

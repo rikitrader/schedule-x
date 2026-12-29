@@ -11,6 +11,7 @@ const es = {
   invalidEvent: 'Evento inválido.', invalidTitle: 'El título debe tener entre 1 y 200 caracteres.', invalidRange: 'El rango de fechas no es válido.', invalidCategory: 'La categoría no es válida.', tooLong: 'El contenido supera el límite permitido.', invalidDate: 'El formato de fecha no es válido.', mustBeJson: 'El contenido debe ser JSON.',
   authRequired: 'Autenticación requerida.', forbidden: 'Acceso denegado.', notFound: 'Evento no encontrado.', badOrigin: 'Origen no autorizado.', routeNotFound: 'Ruta no encontrada.',
   invalidDepartment: 'El departamento no es válido.',
+  changedMeanwhile: 'Otra persona acaba de cambiar este evento, así que no se guardó nada. Ciérralo, ábrelo de nuevo y repite tu cambio.',
 } as const
 
 export type MessageKey = keyof typeof es
@@ -25,6 +26,7 @@ const en: Record<MessageKey, string> = {
   invalidEvent: 'Invalid event.', invalidTitle: 'The title must be 1 to 200 characters.', invalidRange: 'The date range is not valid.', invalidCategory: 'The category is not valid.', tooLong: 'The content exceeds the allowed limit.', invalidDate: 'The date format is not valid.', mustBeJson: 'The request body must be JSON.',
   authRequired: 'Sign-in required.', forbidden: 'Access denied.', notFound: 'Event not found.', badOrigin: 'Origin not allowed.', routeNotFound: 'Route not found.',
   invalidDepartment: 'The department is not valid.',
+  changedMeanwhile: 'Someone else just changed this event, so nothing was saved. Close it, open it again and redo your change.',
 }
 
 export const messages: Record<Locale, Record<MessageKey, string>> = { es, en }

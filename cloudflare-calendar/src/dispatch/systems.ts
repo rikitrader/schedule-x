@@ -1,7 +1,7 @@
 // Workflow & setup: numbered cards that open and close, one line per connection, drawn from what /api/dispatch/systems reports.
 import { esc, icon, plural } from './view'
 
-export type Systems = { acculynx: { ok: boolean | null; ranAt: string | null } | null; crm: { configured: boolean; delivered: number; pending: number; failed: number }; crewApp: number | null; assistant: boolean }
+export type Systems = { acculynx: { ok: boolean | null; ranAt: string | null; connected?: boolean } | null; crm: { configured: boolean; delivered: number; pending: number; failed: number }; crewApp: number | null; assistant: boolean }
 type State = 'on' | 'warn' | 'bad' | 'off' // warn = by design, bad = needs a look
 type Line = { icon: string; name: string; detail?: string; state: State; label?: string }
 const LABEL: Record<State, string> = { on: 'Working', warn: 'Partly working', bad: 'Partly working', off: 'Disconnected' }
@@ -19,14 +19,15 @@ const lineIcon = (name: string) => CHANNEL[name]
   ? `<svg class="wcpr-icon lg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${CHANNEL[name]}</svg>`
   : icon(name).replace('sm', 'lg')
 
-export function systemsHtml(now: Systems) {
+export function systemsHtml(state: Systems) {
+  const now = state.acculynx?.connected === false ? { ...state, acculynx: null } : state
   const ran = now.acculynx?.ranAt ? new Date(now.acculynx.ranAt).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZone: 'America/Los_Angeles' }) : ''
   const sections: Array<[string, Line[]]> = [
     ['Intake and triage', [
       { icon: 'inbox', name: 'Requests queue', detail: 'Editors can add requests. Urgent leaks move to the top. Matching customers and addresses are flagged.', state: 'on' },
       { icon: 'chat', name: 'Alesia on WCPR Chat', detail: 'Alesia creates requests for visits and active leaks. A team member confirms the booking.', state: 'on' },
       { icon: 'whatsapp', name: 'WhatsApp', detail: 'Paste the message into “Draft from a message” for any disconnected channel.', state: 'off' },
-      { icon: 'instagram', name: 'Instagram', state: 'off' }, { icon: 'sms', name: 'SMS', state: 'off' }, { icon: 'mail', name: 'Email', state: 'off' }]],
+      { icon: 'instagram', name: 'Instagram', state: 'off' }, { icon: 'sms', name: 'SMS', state: 'off' }, { icon: 'mail', name: 'Email', detail: 'calendar@wcpr.pro: an email from the office team becomes a request that waits for approval.', state: 'on' }]],
     ['AI review', [
       { icon: 'spark', name: 'Message reader', detail: 'Reads a pasted message into a draft. A team member checks it and saves it.', state: now.assistant ? 'on' : 'off' },
       { icon: 'calendar', name: 'Next opening', detail: 'Fixed rules, not AI: weekdays 8 to 5 with 30 minutes between jobs. Weather, travel and crew skills are still your call.', state: 'on' }]],

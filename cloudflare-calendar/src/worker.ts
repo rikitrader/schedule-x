@@ -1,5 +1,6 @@
 /// <reference types="@cloudflare/workers-types" />
 import { WorkerEntrypoint } from 'cloudflare:workers'
+import { toZoned } from './event-time'
 import { addChatRequest, type ChatRequest } from './dispatch/chat-intake'
 import { scheduleForDays, bookFromEmail, cancelFromEmail, jobDays, takeOff, type EmailBooking } from './dispatch/email-booking'
 import { crmDelete, crmPut, type CrmResult } from './dispatch/crm-guard'
@@ -11,9 +12,14 @@ import { brandAsset, WCPR_RED, wcprHead, wcprIcon, wcprLogo } from './brand'
 import { EVENT_WRITE_PATH, dispatchBoard, handleAdmin, handleEmployeeApi, type EventDeps } from './departments'
 import { hubConfigured, hubDeniedPage, hubFixUrl, hubHome, hubIdentity, hubLoginRedirect, hubRequired, pendingReturn } from './hub'
 import { isMessageKey, t, type Locale } from './i18n'
+import { changedMeanwhile, outdated, sameCopy } from './same-copy'
+import { deletedHere } from './tombstone'
 import { brandName, crmHost, employeeMode, employeeWorkspace, isDefaultTenant, locale, serviceName, timezone, wcprKit, type Env } from './tenant'
+import { EVENT_ORDER, eventPage, pageOf } from './event-pages'
+import { pruneRequestLog } from './request-log'
 import { ClientError, encoder, equalBytes, error, hex, hmacBytes, json, requireSameOrigin, sha256 } from './util'
 
+import { askFromEmail, type EmailAsk } from './dispatch/api'
 import { ACCULYNX_SYNC_CRON, catchUp, runAccuLynxSync, syncStatus } from './acculynx-sync'
 export type { Env }
 
@@ -37,7 +43,17 @@ function validateEvent(value: unknown, lang: Locale = 'es'): EventInput {
   if (description.length > 4000 || location.length > 300) throw invalid('tooLong')
   const dateOnly = /^\d{4}-\d{2}-\d{2}$/u; const zoned = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})?\[[A-Za-z_]+(?:\/[A-Za-z0-9_+\-]+)+\]$/u; const instant = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})$/u
   if (isAllDay ? !(dateOnly.test(start) && dateOnly.test(end)) : !((zoned.test(start) || instant.test(start)) && (zoned.test(end) || instant.test(end)))) throw invalid('invalidDate')
+  if (![start, end].every(realTime)) throw invalid('invalidDate') // "2027-02-31" would break every page that shows that week
+  const at = (value: string) => (/(?:Z|[+-]\d{2}:\d{2})(?:\[|$)/u.test(value) ? Date.parse(value.replace(/\[.*$/u, '')) : NaN)
+  if (!isAllDay && at(start) >= at(end)) throw invalid('invalidRange')
   return { title, start, end, isAllDay, calendarId, description, location }
+}
+/** A day, an hour and a time zone that exist. */
+function realTime(value: string) {
+  const [year, month, day] = value.slice(0, 10).split('-').map(Number); const date = new Date(Date.UTC(year, month - 1, day)); if (date.getUTCMonth() !== month - 1 || date.getUTCDate() !== day) return false
+  const [hour = 0, minute = 0, second = 0] = value.slice(11, 19).split(/[:.Z+[-]/u).map(Number); if (hour > 23 || minute > 59 || second > 59) return false
+  const zone = /\[(.+)\]$/u.exec(value)?.[1]; if (zone) try { new Intl.DateTimeFormat('en-US', { timeZone: zone }); toZoned(value, zone) } catch { return false } // also an offset that is not that zone's, or an hour the clock change skips
+  return true
 }
 
 function eventFromRow(row: EventRow, withDepartment = false) { return { id: row.id, workspaceId: row.workspace_id, ...(withDepartment ? { departmentKey: row.department_key } : {}), title: row.title, start: row.start_at, end: row.end_at, isAllDay: row.is_all_day === 1, calendarId: row.calendar_id, description: row.description, location: row.location, source: row.source, revision: row.revision, createdAt: row.created_at, updatedAt: row.updated_at } }
@@ -48,10 +64,12 @@ async function listEvents(request: Request, env: Env) {
   const url = new URL(request.url); const admin = await isAdmin(request, env); const workspaceId = workspaceForRequest(request, admin); const from = url.searchParams.get('from'); const to = url.searchParams.get('to'); let statement = 'SELECT * FROM calendar_events WHERE workspace_id = ?'; const values: string[] = [workspaceId]
   if (!admin) statement += " AND calendar_id = 'public'"
   if (from && to) { statement += ' AND end_at >= ? AND start_at <= ?'; values.push(from, to) }
-  statement += ' ORDER BY start_at ASC LIMIT 5000'; const result = await env.CALENDAR_DB.prepare(statement).bind(...values).all(); return json({ workspaceId, events: result.results.map((row) => eventFromRow(row as EventRow)) })
+  const after = eventPage(url.searchParams.get('after')); if (!after) return error(t(locale(env), 'invalidRange'), 400)
+  const { rows, next } = pageOf((await env.CALENDAR_DB.prepare(`${statement}${after.sql}${EVENT_ORDER}`).bind(...values, ...after.values).all<EventRow>()).results); return json({ workspaceId, next, events: rows.map((row) => eventFromRow(row)) })
 }
 
-function outboxStatement(env: Env, workspaceId: string, eventId: string, eventType: string, payload: unknown, now: string) { return env.CALENDAR_DB.prepare(`INSERT INTO calendar_webhook_outbox (id,workspace_id,event_id,event_type,payload_json,status,attempts,next_attempt_at,created_at,updated_at) VALUES (?,?,?,?,?,'pending',0,?,?,?)`).bind(crypto.randomUUID(), workspaceId, eventId, eventType, JSON.stringify(payload), now, now, now) }
+/** `when`: the CRM hears of a change only if the change itself was written. */
+function outboxStatement(env: Env, workspaceId: string, eventId: string, eventType: string, payload: unknown, now: string, when = { sql: '1=1', values: [] as unknown[] }) { return env.CALENDAR_DB.prepare(`INSERT INTO calendar_webhook_outbox (id,workspace_id,event_id,event_type,payload_json,status,attempts,next_attempt_at,created_at,updated_at) SELECT ?,?,?,?,?,'pending',0,?,?,? WHERE ${when.sql}`).bind(crypto.randomUUID(), workspaceId, eventId, eventType, JSON.stringify(payload), now, now, now, ...when.values) }
 
 async function createEvent(request: Request, env: Env, ctx: ExecutionContext) {
   const input = validateEvent(await readJson(request)); const workspaceId = workspaceForRequest(request, true); const id = crypto.randomUUID(); const now = new Date().toISOString(); const event = { id, workspaceId, ...input, source: 'calendar', revision: 1, createdAt: now, updatedAt: now }
@@ -61,16 +79,20 @@ async function createEvent(request: Request, env: Env, ctx: ExecutionContext) {
 }
 
 async function updateEvent(request: Request, env: Env, id: string, ctx: ExecutionContext) {
-  const input = validateEvent(await readJson(request)); const workspaceId = workspaceForRequest(request, true); const existing = await env.CALENDAR_DB.prepare('SELECT revision FROM calendar_events WHERE workspace_id=? AND id=?').bind(workspaceId, id).first<{ revision: number }>(); if (!existing) return error('Evento no encontrado.', 404)
+  const body = await readJson(request); const input = validateEvent(body); const workspaceId = workspaceForRequest(request, true); const existing = await env.CALENDAR_DB.prepare('SELECT revision FROM calendar_events WHERE workspace_id=? AND id=?').bind(workspaceId, id).first<{ revision: number }>(); if (!existing) return error('Evento no encontrado.', 404)
+  if (outdated((body as { revision?: unknown }).revision, existing.revision)) return changedMeanwhile(env)
   const revision = Number(existing.revision) + 1; const now = new Date().toISOString(); const event = { id, workspaceId, ...input, source: 'calendar', revision, updatedAt: now }
-  await env.CALENDAR_DB.batch([env.CALENDAR_DB.prepare(`UPDATE calendar_events SET title=?,start_at=?,end_at=?,is_all_day=?,calendar_id=?,description=?,location=?,source='calendar',revision=?,updated_at=? WHERE workspace_id=? AND id=?`).bind(input.title, input.start, input.end, input.isAllDay ? 1 : 0, input.calendarId, input.description, input.location, revision, now, workspaceId, id), outboxStatement(env, workspaceId, id, 'calendar.event.updated', { event }, now)])
+  const results = await env.CALENDAR_DB.batch([outboxStatement(env, workspaceId, id, 'calendar.event.updated', { event }, now, sameCopy(workspaceId, id, existing.revision)), env.CALENDAR_DB.prepare(`UPDATE calendar_events SET title=?,start_at=?,end_at=?,is_all_day=?,calendar_id=?,description=?,location=?,source='calendar',revision=?,updated_at=? WHERE workspace_id=? AND id=? AND revision=?`).bind(input.title, input.start, input.end, input.isAllDay ? 1 : 0, input.calendarId, input.description, input.location, revision, now, workspaceId, id, existing.revision)])
+  if (!Number(results[0].meta.changes)) return changedMeanwhile(env)
   ctx.waitUntil(drainWebhookOutbox(env)); const row = await env.CALENDAR_DB.prepare('SELECT * FROM calendar_events WHERE workspace_id=? AND id=?').bind(workspaceId, id).first(); return json({ event: eventFromRow(row as EventRow) })
 }
 
-async function deleteEvent(env: Env, workspaceId: string, id: string, ctx: ExecutionContext) {
+async function deleteEvent(env: Env, workspaceId: string, id: string, ctx: ExecutionContext, seen: string | null) {
   const existing = await env.CALENDAR_DB.prepare('SELECT revision FROM calendar_events WHERE workspace_id=? AND id=?').bind(workspaceId, id).first<{ revision: number }>(); if (!existing) return error('Evento no encontrado.', 404)
+  if (outdated(seen, existing.revision)) return changedMeanwhile(env)
   const now = new Date().toISOString(); const payload = { event: { id, workspaceId, revision: Number(existing.revision) + 1, updatedAt: now } }
-  await env.CALENDAR_DB.batch([env.CALENDAR_DB.prepare('DELETE FROM calendar_events WHERE workspace_id=? AND id=?').bind(workspaceId, id), outboxStatement(env, workspaceId, id, 'calendar.event.deleted', payload, now)])
+  const results = await env.CALENDAR_DB.batch([outboxStatement(env, workspaceId, id, 'calendar.event.deleted', payload, now, sameCopy(workspaceId, id, existing.revision)), env.CALENDAR_DB.prepare('DELETE FROM calendar_events WHERE workspace_id=? AND id=? AND revision=?').bind(workspaceId, id, existing.revision)])
+  if (!Number(results[0].meta.changes)) return changedMeanwhile(env)
   ctx.waitUntil(drainWebhookOutbox(env)); return new Response(null, { status: 204 })
 }
 
@@ -89,7 +111,10 @@ async function handleInternalApi(request: Request, env: Env) {
   if (employeeMode(env) && workspaceId !== employeeWorkspace(env)) return error('Ruta no encontrada.', 404)
   if (request.method !== 'GET' && !/^[A-Za-z0-9][A-Za-z0-9_-]{7,127}$/u.test(requestId)) return error('Identificador de solicitud inválido.', 400)
   if (request.method !== 'GET') { const replay = await env.CALENDAR_DB.prepare('SELECT response_status as status,response_json as body FROM calendar_service_requests WHERE request_id=? AND workspace_id=?').bind(requestId, workspaceId).first<{ status: number; body: string | null }>(); if (replay) return new Response(replay.body, { status: replay.status, headers: replay.body ? { 'content-type': 'application/json; charset=utf-8' } : {} }) }
-  if (request.method === 'GET' && !eventId) { const rows = await env.CALENDAR_DB.prepare('SELECT * FROM calendar_events WHERE workspace_id=? ORDER BY start_at,id LIMIT 5000').bind(workspaceId).all(); return json({ workspaceId, events: rows.results.map((row) => eventFromRow(row as EventRow)) }) }
+  if (request.method === 'GET' && !eventId) {
+    const after = eventPage(url.searchParams.get('after')); if (!after) return error('Ruta no encontrada.', 400)
+    const { rows, next } = pageOf((await env.CALENDAR_DB.prepare(`SELECT * FROM calendar_events WHERE workspace_id=?${after.sql}${EVENT_ORDER}`).bind(workspaceId, ...after.values).all<EventRow>()).results); return json({ workspaceId, next, events: rows.map((row) => eventFromRow(row)) })
+  }
   // The dispatch board guards CRM writes (revision, unsent board changes, crew clashes) and audits each one.
   const remember = async (result: CrmResult, wrap: boolean) => {
     const row = wrap && result.status === 200 ? await env.CALENDAR_DB.prepare('SELECT * FROM calendar_events WHERE workspace_id=? AND id=?').bind(workspaceId, eventId).first() : null
@@ -102,6 +127,7 @@ async function handleInternalApi(request: Request, env: Env) {
     await ensureWorkspace(env, workspaceId, typeof body.workspaceName === 'string' ? body.workspaceName : workspaceId, 'crm')
     // Board time, not the CRM's clock: the AccuLynx sync compares it with its own last run to spot a person's edit.
     if (dispatchBoard(env)) return remember(await crmPut(env, workspaceId, eventId, input, revision, new Date().toISOString()), true)
+    if (await deletedHere(env, workspaceId, eventId, revision)) return remember({ status: 200, body: { conflict: true } }, false)
     await env.CALENDAR_DB.prepare(`INSERT INTO calendar_events (workspace_id,id,title,start_at,end_at,is_all_day,calendar_id,description,location,source,revision,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,'crm',?,?,?) ON CONFLICT(workspace_id,id) DO UPDATE SET title=excluded.title,start_at=excluded.start_at,end_at=excluded.end_at,is_all_day=excluded.is_all_day,calendar_id=excluded.calendar_id,description=excluded.description,location=excluded.location,source='crm',revision=excluded.revision,updated_at=excluded.updated_at WHERE excluded.revision>=calendar_events.revision`).bind(workspaceId, eventId, input.title, input.start, input.end, input.isAllDay ? 1 : 0, input.calendarId, input.description, input.location, revision, now, now).run()
     const row = await env.CALENDAR_DB.prepare('SELECT * FROM calendar_events WHERE workspace_id=? AND id=?').bind(workspaceId, eventId).first(); const responseBody = JSON.stringify({ event: eventFromRow(row as EventRow) }); await env.CALENDAR_DB.prepare('INSERT INTO calendar_service_requests (request_id,workspace_id,method,path,response_status,response_json,received_at) VALUES (?,?,?,?,200,?,?)').bind(requestId, workspaceId, request.method, url.pathname, responseBody, new Date().toISOString()).run(); return new Response(responseBody, { headers: { 'content-type': 'application/json; charset=utf-8' } })
   }
@@ -183,7 +209,7 @@ function dispatchHtml(response: Response, env: Env) {
 async function handleApi(request: Request, env: Env, ctx: ExecutionContext) {
   const url = new URL(request.url)
   if (url.pathname.startsWith('/api/internal/')) return handleInternalApi(request, env)
-  if (url.pathname === '/api/health' && request.method === 'GET') { const db = await env.CALENDAR_DB.prepare('SELECT 1 AS ok').first<{ ok: number }>(); return json({ ok: db?.ok === 1, service: serviceName(env), crmSyncConfigured: Boolean(env.CALENDAR_SYNC_SECRET && env.CRM_WEBHOOK_URL), ...(await syncStatus(env).then((status) => (status ? { acculynxSync: status } : {}))) }) }
+  if (url.pathname === '/api/health' && request.method === 'GET') { const db = await (async () => env.CALENDAR_DB.prepare('SELECT 1 AS ok').first<{ ok: number }>())().catch((caught: unknown) => { console.error('health_database_failed', String(caught).slice(0, 300)); return null }); if (!db) return json({ ok: false, service: serviceName(env) }, 503); return json({ ok: db.ok === 1, service: serviceName(env), crmSyncConfigured: Boolean(env.CALENDAR_SYNC_SECRET && env.CRM_WEBHOOK_URL), ...(await syncStatus(env).then((status) => (status ? { acculynxSync: status } : {}))) }) }
   if (url.pathname === '/api/auth/session' && request.method === 'GET') return json({ authenticated: await isAdmin(request, env) })
   if (url.pathname === '/api/auth/login' && request.method === 'POST') { if (!requireSameOrigin(request)) return error('Origen no autorizado.', 403); if (hubRequired(env)) return error('Inicia sesión desde el hub.', 403); return adminPasswordLogin(request, env, await readJson(request) as { password?: unknown }) }
   if (url.pathname === '/api/auth/logout' && request.method === 'POST') { if (!requireSameOrigin(request)) return error('Origen no autorizado.', 403); return adminPasswordLogout(request, env) }
@@ -194,7 +220,7 @@ async function handleApi(request: Request, env: Env, ctx: ExecutionContext) {
   if (url.pathname === '/api/events' && request.method === 'POST') return createEvent(request, env, ctx)
   const match = url.pathname.match(/^\/api\/events\/([A-Za-z0-9][A-Za-z0-9_.:@-]{0,191})$/u)
   if (match && request.method === 'PUT') return updateEvent(request, env, match[1], ctx)
-  if (match && request.method === 'DELETE') return deleteEvent(env, workspaceForRequest(request, true), match[1], ctx)
+  if (match && request.method === 'DELETE') return deleteEvent(env, workspaceForRequest(request, true), match[1], ctx, url.searchParams.get('revision'))
   return error('Ruta no encontrada.', 404)
 }
 
@@ -254,6 +280,8 @@ export class DispatchRpc extends WorkerEntrypoint<Env> {
   addRequest(input: ChatRequest) { return addChatRequest(this.env, input) }
   // Emailed bookings (calendar@, checked by the Work Orders Worker). The CRM outbox drains after each change.
   async bookFromEmail(input: EmailBooking) { const result = await bookFromEmail(this.env, input); this.ctx.waitUntil(drainWebhookOutbox(this.env)); return result }
+  // An email that asks for a crew day: the board's own save, always as a request that waits for approval.
+  askFromEmail(input: EmailAsk) { return askFromEmail(this.env, this.ctx, employeeDeps(this.env), input) }
   // Read-only: every dated job in a range, for the approval summary of a calendar request (Work Orders Worker).
   scheduleForDays(from: string, to: string) { return scheduleForDays(this.env, from, to) }
   async cancelFromEmail(ref: string, by: string) { const result = await cancelFromEmail(this.env, ref, by); this.ctx.waitUntil(drainWebhookOutbox(this.env)); return result }
@@ -277,9 +305,12 @@ export default {
     if (url.protocol === 'http:') { url.protocol = 'https:'; return new Response(null, { status: 301, headers: { location: url.toString(), 'strict-transport-security': HSTS } }) }
     let response: Response
     try { response = await route(request, env, ctx) }
-    catch (caught) { console.error('request_failed', caught instanceof Error ? caught.message : 'unknown'); if (url.pathname.startsWith('/api/')) { const message = caught instanceof Error ? caught.message : 'Error inesperado.'; response = caught instanceof ClientError ? error(message, caught.status) : error(message, message.includes('JSON') || message.includes('válid') || message.includes('límite') ? 400 : 500) } else response = new Response('Internal Server Error', { status: 500 }) }
+    catch (caught) { console.error('request_failed', caught instanceof Error ? caught.message : 'unknown'); if (url.pathname.startsWith('/api/')) {
+      // Only messages written for people go out. Anything else (a database error) stays in the log.
+      response = caught instanceof ClientError ? error(caught.message, caught.status) : caught instanceof SyntaxError ? error(t(locale(env), 'mustBeJson'), 400) : error(t(locale(env), 'unexpected'), 500)
+    } else response = new Response('Internal Server Error', { status: 500 }) }
     const headers = new Headers(response.headers); headers.set('strict-transport-security', HSTS)
     return new Response(response.body, { status: response.status, statusText: response.statusText, headers })
   },
-  async scheduled(event: ScheduledController, env: Env, ctx: ExecutionContext) { const minute = new Date(event.scheduledTime).getUTCMinutes(); ctx.waitUntil(event.cron === ACCULYNX_SYNC_CRON ? runAccuLynxSync(env, outboxStatement) : minute % 5 === 3 ? catchUp(env, outboxStatement) : Promise.all([drainWebhookOutbox(env), retryUnloggedCancels(env).catch((caught) => console.error('unlogged_cancel_retry_failed', String(caught).slice(0, 200))), ...(minute % 10 === 0 ? [reconcilePending(env).catch((caught) => console.error('pending_reconcile_failed', String(caught).slice(0, 200)))] : [])])) },
+  async scheduled(event: ScheduledController, env: Env, ctx: ExecutionContext) { const minute = new Date(event.scheduledTime).getUTCMinutes(); ctx.waitUntil(event.cron === ACCULYNX_SYNC_CRON ? runAccuLynxSync(env, outboxStatement) : minute % 5 === 3 ? catchUp(env, outboxStatement) : Promise.all([drainWebhookOutbox(env), pruneRequestLog(env).catch((caught) => console.error('request_log_prune_failed', String(caught).slice(0, 200))), retryUnloggedCancels(env).catch((caught) => console.error('unlogged_cancel_retry_failed', String(caught).slice(0, 200))), ...(minute % 10 === 0 ? [reconcilePending(env).catch((caught) => console.error('pending_reconcile_failed', String(caught).slice(0, 200)))] : [])])) },
 } satisfies ExportedHandler<Env>

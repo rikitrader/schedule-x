@@ -267,7 +267,9 @@ describe('AccuLynx sync with the gate on', () => {
     }))
   }
   const synced = (extra = {}) => { const on = makeEnv({ ACCULYNX_SYNC: 'true', ACCULYNX_API_KEY: 'k', ACCULYNX_CALENDAR_DEPARTMENTS: JSON.stringify({ 'Field Calendar': 'operations' }), ...extra }); on.CALENDAR_DB.raw.prepare("INSERT INTO acculynx_sync_state (key,value,updated_at) VALUES ('backfill_cursor','2099-01-01','x')").run(); return on }
-  const run = (on: TestEnv, at: string) => runAccuLynxSync(on, outbox, new Date(at))
+  // The board is read right after the run, so it lives at the same moment.
+  const run = (on: TestEnv, at: string) => { vi.useFakeTimers({ toFake: ['Date'], now: new Date(at) }); return runAccuLynxSync(on, outbox, new Date(at)) }
+  afterEach(() => { vi.useRealTimers() })
 
   it('turns a production appointment into one request, however often it is seen; other appointments sync as before', async () => {
     const on = synced()
@@ -450,4 +452,22 @@ describe('tenants without the gate', () => {
     const unchanged = makeEnv({ SCHEDULE_APPROVAL: undefined }); expect(await rpc(unchanged).clearPending({ requestId: 'CR-1' })).toEqual({ ok: true })
     expect(asked(makeEnv({ SCHEDULE_APPROVAL: undefined }))).toHaveLength(0)
   })
+})
+
+it.each([false, true])('requires fresh confirmation when approved duration changes (all day %s)', async (allDay) => {
+  const date = '2027-03-02'
+  const job = await booked(env, { status: 'Confirmed', ...(allDay ? { timing: { date, time: null } } : {}) })
+  const status = () => env.CALENDAR_DB.raw.prepare('SELECT status FROM dispatch_jobs WHERE id=?').get(job.id)?.status
+  expect(status()).toBe('Confirmed')
+  expect(await rpc().applyApprovedChange({ requestId: 'duration1', boardEventId: job.id, date, days: allDay ? 2 : 1, time: allDay ? null : 540, minutes: allDay ? 0 : 180, assignee: 'Crew A', service: 'Installation' })).toMatchObject({ ok: true })
+  expect(status()).toBe('Scheduled')
+})
+
+it('refuses a conflicting move even when the original job was written in the same millisecond', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] })
+  const { id } = await booked()
+  await booked(env, { timing: { date: '2027-03-03', time: 540, minutes: 120 } })
+  const result = await rpc().applyApprovedChange({ requestId: 'collision1', boardEventId: id, date: '2027-03-03', days: 1, time: 540, minutes: 120, assignee: 'Crew A', service: 'Installation' })
+  expect(result.ok).toBe(false)
+  expect(count("SELECT COUNT(*) FROM pending_changes WHERE status='applied'")).toBe(0)
 })

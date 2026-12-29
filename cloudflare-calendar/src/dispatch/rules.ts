@@ -43,7 +43,7 @@ export type Busy = { start: number; end: number }
 export const BUFFER_MINUTES = 30
 const DAY_START = 8 * 60
 const DAY_END = 17 * 60
-const SEARCH_DAYS = 14
+export const SEARCH_DAYS = 14
 
 export const clock = (minutes: number) => `${Math.floor(minutes / 60) % 12 || 12}:${String(minutes % 60).padStart(2, '0')} ${minutes < 720 ? 'AM' : 'PM'}`
 export const addDays = (date: string, days: number) => Temporal.PlainDate.from(date).add({ days }).toString()
@@ -94,8 +94,16 @@ export const assigneeKey = (name: string) => name.trim().replace(/\s+/gu, ' ').r
 /** How an assignee is stored: trimmed, single spaces, case kept. */
 export const cleanAssignee = (name: string) => name.trim().replace(/\s+/gu, ' ')
 
-// Money stays off the board for Limited (viewer) staff: amounts after $, before %, or after a money word.
-const MONEY_WORDS = /(\b(?:prices?|costs?|totals?|contracts?|margins?|precios?|costos?|pagos?)\b[^\d\n]{0,24}?)\d+(?:,\d{3})*(?:\.\d+)?/giu
+// Money stays off the board for Limited (viewer) staff: amounts after $, before %, next to a currency, or beside a money word.
+const AMOUNT = '\\d+(?:,\\d{3})*(?:\\.\\d+)?'
+/** Next to a money word, but not money: a phone number, a time or date, a count of something, the number of a job. */
+const NOT_MONEY = '(?![\\d,.]*\\d)(?![-.\\s]\\d{3}[-.\\s]\\d{4})(?!\\)?\\s?:\\d)(?!(?<=(?<!\\d)\\d{1,2})/\\d{1,2}(?!\\d))(?!\\s*(?:squares?|sqs?|bundles?|rolls?|sheets?|pieces?|pcs|boxes|days?|weeks?|hours?|feet|ft|vents?|cuadros?|rollos?|d[ií]as?|semanas?|horas?)\\b)'
+const MONEY_WORDS = new RegExp(`(\\b(?:prices?|costs?|totals?|contracts?|margins?|deposits?|balances?|invoices?|amounts?|payments?|paid|fees?|precios?|costos?|pagos?|dep[oó]sitos?|saldos?|facturas?|montos?|abonos?|anticipos?)\\b[^\\d\\n]{0,24}?(?:\\d{1,2}/\\d{1,2}(?:/\\d{2,4})?\\s+)?)${AMOUNT}${NOT_MONEY}`, 'giu')
+const MONEY_OF = new RegExp(`(•••\\s?(?:of|out of|de|/)\\s?)${AMOUNT}${NOT_MONEY}`, 'giu')
+const MONEY_RANGE = new RegExp(`(•••[-–/])${AMOUNT}${NOT_MONEY}`, 'gu')
+const MONEY_CHECK = new RegExp(`(\\b(?:cash|efectivo|cheque|check)\\s(?:for|of|de|por)\\s)\\d[\\d,.]{2,}${NOT_MONEY}`, 'giu')
+const MONEY_AFTER = new RegExp(`(?<![\\d,.])(?<!\\bjob\\s?#?\\s?)${AMOUNT}(k?\\s?(?:(?:in|de)\\s)?(?:deposit|balance|down payment|cash|USD|dollars?|bucks|d[oó]lares|dep[oó]sito|saldo|abono|anticipo|en efectivo|efectivo)(?![\\p{L}\\p{N}]))`, 'giu')
+const MONEY_USD = new RegExp(`(\\bUSD\\s?)${AMOUNT}`, 'giu')
 export function redactMoney(text: string) {
-  return text.replace(/(?:US)?\$\s*\d+(?:,\d{3})*(?:\.\d+)?(?:\s?[kKmM]\b)?/gu, () => '$•••').replace(/\d+(?:,\d{3})*(?:\.\d+)?\s?%/gu, () => '••%').replace(MONEY_WORDS, (_, lead: string) => `${lead}•••`)
+  return text.replace(/(?:US)?\$\s*\d+(?:,\d{3})*(?:\.\d+)?(?:\s?[kKmM]\b)?/gu, () => '$•••').replace(/\d+(?:,\d{3})*(?:\.\d+)?\s?%/gu, () => '••%').replace(MONEY_AFTER, (_, tail: string) => `•••${tail}`).replace(MONEY_USD, (_, lead: string) => `${lead}•••`).replace(MONEY_WORDS, (_, lead: string) => `${lead}•••`).replace(MONEY_RANGE, (_, lead: string) => `${lead}•••`).replace(MONEY_CHECK, (_, lead: string) => `${lead}•••`).replace(MONEY_OF, (_, lead: string) => `${lead}•••`)
 }
