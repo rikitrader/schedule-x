@@ -27,7 +27,7 @@ export function systemsHtml(state: Systems) {
       { icon: 'inbox', name: 'Requests queue', detail: 'Editors can add requests. Urgent leaks move to the top. Matching customers and addresses are flagged.', state: 'on' },
       { icon: 'chat', name: 'Alesia on WCPR Chat', detail: 'Alesia creates requests for visits and active leaks. A team member confirms the booking.', state: 'on' },
       { icon: 'whatsapp', name: 'WhatsApp', detail: 'Paste the message into “Draft from a message” for any disconnected channel.', state: 'off' },
-      { icon: 'instagram', name: 'Instagram', state: 'off' }, { icon: 'sms', name: 'SMS', state: 'off' }, { icon: 'mail', name: 'Email', state: 'off' }]],
+      { icon: 'instagram', name: 'Instagram', state: 'off' }, { icon: 'sms', name: 'SMS', state: 'off' }, { icon: 'mail', name: 'Email', detail: 'calendar@wcpr.pro: an email from the office team becomes a request that waits for approval.', state: 'on' }]],
     ['AI review', [
       { icon: 'spark', name: 'Message reader', detail: 'Reads a pasted message into a draft. A team member checks it and saves it.', state: now.assistant ? 'on' : 'off' },
       { icon: 'calendar', name: 'Next opening', detail: 'Fixed rules, not AI: weekdays 8 to 5 with 30 minutes between jobs. Weather, travel and crew skills are still your call.', state: 'on' }]],

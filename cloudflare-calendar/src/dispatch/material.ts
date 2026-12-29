@@ -21,7 +21,7 @@ export async function checkMaterial(env: Env, acculynxId: string, date: string, 
   catch (caught) { console.error('material_check_failed', String(caught).slice(0, 200)); return { state: 'unverified', note: 'Material not verified: the work orders app did not answer.' } }
   if (!answer || typeof answer.ok !== 'boolean') return { state: 'unverified', note: 'Material not verified: the work orders app gave no answer.' }
   if (!answer.ok) {
-    const reasons = Array.isArray(answer.reasons) ? answer.reasons.filter((r) => typeof r === 'string').map((r) => r.slice(0, 200)).slice(0, 8) : []
+    const reasons = Array.isArray(answer.reasons) ? answer.reasons.filter((r) => typeof r === 'string').map((r) => r.slice(0, 500)).slice(0, 8) : []
     const earliest = typeof answer.earliest === 'string' && /^\d{4}-\d{2}-\d{2}$/u.test(answer.earliest) ? answer.earliest : null
     return { state: 'blocked', reasons, earliest, note: answer.partial && reasons.length ? reasons.join('; ') : `Material is not ready for ${shortDate(date)}${reasons.length ? `: ${reasons.join('; ').replace(/\.+$/u, '')}` : ''}. Earliest compliant date: ${earliest ? shortDate(earliest) : 'none yet'}.` }
   }

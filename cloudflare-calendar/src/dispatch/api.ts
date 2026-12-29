@@ -166,7 +166,31 @@ async function hold(env: Env, principal: Principal, h: HoldInput, now: string): 
   return json({ error: outcome.message, ...(outcome.kind === 'refused' ? { refused: true } : {}) }, outcome.kind === 'refused' ? 409 : 503)
 }
 
-async function save(request: Request, env: Env, ctx: ExecutionContext, principal: Principal, deps: EventDeps, id: string | null) {
+/** An email to calendar@ (Work Orders checked the sender and found the job and the crew): the same save as the board's form. */
+export type EmailAsk = { eventId: string | null; by: { email: string; name: string }; acculynxId: string; title: string; location: string; service: string; assignee: string; notes: string; reason: string; date: string; lastDate: string; time: number | null; minutes: number }
+export type EmailAnswer = { requestId: string; label: string } | { error: string }
+/** What the email adds goes first; what was there stays below it, as far as it fits. */
+const withNote = (kept: string, added: string) => `${added}${kept ? `\n\nBefore: ${kept}` : ''}`.slice(0, 4000)
+/** Always a request, never a write: an inspection waits for approval here too, because an email has no signed-in person. */
+export async function askFromEmail(env: Env, ctx: ExecutionContext, deps: EventDeps, a: EmailAsk): Promise<EmailAnswer> {
+  if (!approvalOn(env)) return { error: 'Approvals are off, so an email can\'t ask for a change.' }
+  let kept = ''; let department = 'operations' // a move stays in the entry's own department (AccuLynx jobs sit in General)
+  if (a.eventId !== null) {
+    const row = await store.findScheduled(env, a.eventId)
+    if (!row || row.status === 'Canceled' || row.acculynx_job_id !== a.acculynxId) return { error: 'The job changed on the calendar just now. Send the email again.' }
+    department = row.department_key; kept = store.jobFromRow(row, timezone(env)).notes
+  }
+  const timing = { date: a.date, lastDate: a.lastDate, time: a.time, minutes: a.minutes }
+  const body = a.eventId !== null ? { timing, reason: a.reason, ...(a.notes && !kept.includes(a.notes) ? { notes: withNote(kept, a.notes) } : {}) } : { timing, reason: a.reason, title: a.title, location: a.location, service: a.service, assignee: a.assignee, notes: a.notes, acculynxJobId: a.acculynxId, departmentKey: department }
+  const principal: Principal = { kind: 'user', email: a.by.email, name: a.by.name, admin: false, roles: new Map([[department, 'operator']]) }
+  const request = new Request('https://calendar.internal/api/dispatch/jobs', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
+  let answer: { pending?: { requestId: string; label: string }; error?: string }
+  try { answer = await (await save(request, env, ctx, principal, deps, a.eventId, true)).json() } catch (caught) { if (caught instanceof ClientError) return { error: caught.message }; throw caught }
+  return answer.pending ? { requestId: answer.pending.requestId, label: answer.pending.label } : { error: answer.error ?? 'The calendar did not take it. Nothing changed.' }
+}
+
+/** `ask`: never written directly, whatever the job is (see askFromEmail). */
+async function save(request: Request, env: Env, ctx: ExecutionContext, principal: Principal, deps: EventDeps, id: string | null, ask = false) {
   const body = await deps.readJson(request); const input = parseInput(env, body); const now = new Date().toISOString(); const workspaceId = employeeWorkspace(env)
   const row = id ? await store.findScheduled(env, id) : null; const waiting = id && !row ? await store.findRequest(env, id) : null
   const from = row?.department_key ?? waiting?.department_key
@@ -226,7 +250,7 @@ async function save(request: Request, env: Env, ctx: ExecutionContext, principal
   let ok: boolean; const gates: string[] = []; let logged = false // a cancel Work Orders already wrote down and acted on
   const wasProduction = approvalOn(env) && before !== null && await productionOf(env, before, row?.description ?? '')
   const isNowProduction = approvalOn(env) && await productionOf(env, { departmentKey: job.departmentKey, service: afterService(job), serviceGuessed: job.service === null, acculynxJobId: job.acculynxJobId, assignee: job.assignee ?? before?.assignee ?? '' }, job.description)
-  const gated = wasProduction || isNowProduction
+  const gated = ask || wasProduction || isNowProduction
   // "Inspection" on a tear-off would skip the approval and the material check.
   if (approvalOn(env) && !gated && !toRequest && ['Scheduled', 'Confirmed'].includes(status) && job.service && ['Installation', 'Repair'].includes(guessService(job.title)) && !/\b(?:inspect\w*|estimates?|quotes?|bids?|check|walk)\b/iu.test(job.title) && await productionCrew(env, 'Installation', assignee))
     return error(`"${job.title}" for ${assignee} sounds like crew work, but the service says ${job.service}. Choose Installation or Repair so it goes for approval. If it really is an inspection, put the word inspection in the name.`, 409)
@@ -265,6 +289,7 @@ async function save(request: Request, env: Env, ctx: ExecutionContext, principal
         const answer = await hold(env, principal, { kind: kind!, before, job, schedule, source: input.source, reason: input.reason, eventId: row?.id ?? null, gates, offDay: offDay ? input.offDay ?? null : null }, now); if (answer) return answer; logged = kind === 'cancel'
       }
     }
+    if (ask) return error('It is already on the calendar for that day and time, so there is nothing to change.', 409)
     ok = row ? await store.updateEvent(env, row, job, slot, free, now) : await store.createEvent(env, job, slot!, free, now)
     if (!ok && logged) ok = await onLatest(env, jobId, (latest) => store.updateEvent(env, latest, onTop(latest), slot, free, now))
     if (!ok && needsRoom && held && assignee) { const clash = await store.clashMessage(env, jobId, assignee, held, (key) => roleAtLeast(principal.roles.get(key), 'operator')); if (clash) return error(clash, 409) }

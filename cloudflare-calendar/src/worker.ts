@@ -19,6 +19,7 @@ import { EVENT_ORDER, eventPage, pageOf } from './event-pages'
 import { pruneRequestLog } from './request-log'
 import { ClientError, encoder, equalBytes, error, hex, hmacBytes, json, requireSameOrigin, sha256 } from './util'
 
+import { askFromEmail, type EmailAsk } from './dispatch/api'
 import { ACCULYNX_SYNC_CRON, catchUp, runAccuLynxSync, syncStatus } from './acculynx-sync'
 export type { Env }
 
@@ -279,6 +280,8 @@ export class DispatchRpc extends WorkerEntrypoint<Env> {
   addRequest(input: ChatRequest) { return addChatRequest(this.env, input) }
   // Emailed bookings (calendar@, checked by the Work Orders Worker). The CRM outbox drains after each change.
   async bookFromEmail(input: EmailBooking) { const result = await bookFromEmail(this.env, input); this.ctx.waitUntil(drainWebhookOutbox(this.env)); return result }
+  // An email that asks for a crew day: the board's own save, always as a request that waits for approval.
+  askFromEmail(input: EmailAsk) { return askFromEmail(this.env, this.ctx, employeeDeps(this.env), input) }
   // Read-only: every dated job in a range, for the approval summary of a calendar request (Work Orders Worker).
   scheduleForDays(from: string, to: string) { return scheduleForDays(this.env, from, to) }
   async cancelFromEmail(ref: string, by: string) { const result = await cancelFromEmail(this.env, ref, by); this.ctx.waitUntil(drainWebhookOutbox(this.env)); return result }
