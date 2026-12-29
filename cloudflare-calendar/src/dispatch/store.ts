@@ -172,35 +172,38 @@ const metaStatement = (env: Env, job: Saved, isRequest: boolean, now: string, wh
   .bind(employeeWorkspace(env), job.id, isRequest ? 1 : 0, job.departmentKey, job.service, job.assignee, job.status, job.notes, job.urgent ? 1 : 0, JSON.stringify(job.closeout), isRequest ? job.title : '', isRequest ? job.location : '', job.minutes, now, now, job.acculynxJobId ?? null, job.materialCheck ?? null, ...when.values)
 
 // The CRM hears about a change only if the change itself was accepted.
-const outboxWhen = (env: Env, eventId: string, type: string, event: unknown, now: string, when: Condition) => env.CALENDAR_DB.prepare(`INSERT INTO calendar_webhook_outbox (id,workspace_id,event_id,event_type,payload_json,status,attempts,next_attempt_at,created_at,updated_at) SELECT ?,?,?,?,?,'pending',0,?,?,? WHERE ${when.sql}`)
-  .bind(crypto.randomUUID(), employeeWorkspace(env), eventId, type, JSON.stringify({ event }), now, now, now, ...when.values)
+// Its row goes first and carries the conditions; everything after it runs only if this very row is there. The time and the revision
+// cannot tell two saves of the same millisecond apart, a random id can.
+function announce(env: Env, eventId: string, type: string, event: unknown, now: string, when: Condition) {
+  const id = crypto.randomUUID(); const sent: Condition = { sql: 'EXISTS (SELECT 1 FROM calendar_webhook_outbox WHERE id=?)', values: [id] }
+  return { sent, statement: outboxWhen(env, id, eventId, type, event, now, when) }
+}
+const outboxWhen = (env: Env, id: string, eventId: string, type: string, event: unknown, now: string, when: Condition) => env.CALENDAR_DB.prepare(`INSERT INTO calendar_webhook_outbox (id,workspace_id,event_id,event_type,payload_json,status,attempts,next_attempt_at,created_at,updated_at) SELECT ?,?,?,?,?,'pending',0,?,?,? WHERE ${when.sql}`)
+  .bind(id, employeeWorkspace(env), eventId, type, JSON.stringify({ event }), now, now, now, ...when.values)
 
-export const written = (env: Env, id: string, revision: number, now: string): Condition => ({ sql: 'EXISTS (SELECT 1 FROM calendar_events WHERE workspace_id=? AND id=? AND revision=? AND updated_at=?)', values: [employeeWorkspace(env), id, revision, now] })
-const noEvent = (env: Env, id: string): Condition => ({ sql: 'NOT EXISTS (SELECT 1 FROM calendar_events WHERE workspace_id=? AND id=?)', values: [employeeWorkspace(env), id] })
+const deleteEvent = (env: Env, id: string, when: Condition) => env.CALENDAR_DB.prepare(`DELETE FROM calendar_events WHERE workspace_id=? AND id=? AND ${when.sql}`).bind(employeeWorkspace(env), id, ...when.values)
 const accepted = (results: D1Result[]) => Number(results[0].meta.changes) === 1
 
 /** `replaces`: the booking that goes back to requests; `waiting`: the request as it was read. Either one changed since = nothing is written. */
 export async function saveRequest(env: Env, job: Saved, now: string, replaces?: ScheduleRow, waiting?: RequestRow | null) {
   const workspaceId = employeeWorkspace(env)
   if (!replaces) return accepted(await env.CALENDAR_DB.batch([metaStatement(env, job, true, now, waiting ? requestUnchanged(env, waiting) : ALWAYS)]))
-  const same = unchanged(env, replaces); const gone = noEvent(env, job.id)
-  return accepted(await env.CALENDAR_DB.batch([
-    env.CALENDAR_DB.prepare(`DELETE FROM calendar_events WHERE workspace_id=? AND id=? AND ${same.sql}`).bind(workspaceId, job.id, ...same.values),
-    outboxWhen(env, job.id, 'calendar.event.deleted', { id: job.id, workspaceId, departmentKey: replaces.department_key, revision: replaces.revision + 1, updatedAt: now }, now, gone),
-    metaStatement(env, job, true, now, gone),
-  ]))
+  const { sent, statement } = announce(env, job.id, 'calendar.event.deleted', { id: job.id, workspaceId, departmentKey: replaces.department_key, revision: replaces.revision + 1, updatedAt: now }, now, unchanged(env, replaces))
+  return accepted(await env.CALENDAR_DB.batch([statement, deleteEvent(env, job.id, sent), metaStatement(env, job, true, now, sent)]))
 }
 
 /** The first revision of an entry. An id can come back (a date cleared and given again, a visit deleted and synced again) and the CRM
  *  ignores a revision below the last one it saw, then deletes the entry: so it starts from the clock (seconds of 2026 on), never at 1. */
 export const firstRevision = (now: string) => Math.max(1, Math.floor((Date.parse(now) - Date.UTC(2026, 0, 1)) / 1000))
-/** The statements of a new booking; the first (the event) runs only when `free` holds, the rest only if it ran. */
+/** The statements of a new booking; the first runs only when `free` holds, the rest only if it ran. */
 export function createStatements(env: Env, job: Saved, slot: Slot, free: Condition, now: string) {
-  const workspaceId = employeeWorkspace(env); const revision = firstRevision(now); const done = written(env, job.id, revision, now)
+  const workspaceId = employeeWorkspace(env); const revision = firstRevision(now)
   const event = { id: job.id, workspaceId, departmentKey: job.departmentKey, title: job.title, start: slot.start, end: slot.end, isAllDay: Boolean(slot.allDay), calendarId: 'team', description: job.description, location: job.location, source: 'calendar', revision, createdAt: now, updatedAt: now }
+  const { sent, statement } = announce(env, job.id, 'calendar.event.created', event, now, free)
   return [
-    env.CALENDAR_DB.prepare(`INSERT INTO calendar_events (workspace_id,id,title,start_at,end_at,is_all_day,calendar_id,description,location,source,revision,created_at,updated_at,department_key) SELECT ?,?,?,?,?,?,'team',?,?,'calendar',?,?,?,? WHERE ${free.sql}`).bind(workspaceId, job.id, job.title, slot.start, slot.end, slot.allDay ? 1 : 0, job.description, job.location, revision, now, now, job.departmentKey, ...free.values),
-    outboxWhen(env, job.id, 'calendar.event.created', event, now, done), metaStatement(env, job, false, now, done),
+    statement,
+    env.CALENDAR_DB.prepare(`INSERT INTO calendar_events (workspace_id,id,title,start_at,end_at,is_all_day,calendar_id,description,location,source,revision,created_at,updated_at,department_key) SELECT ?,?,?,?,?,?,'team',?,?,'calendar',?,?,?,? WHERE ${sent.sql}`).bind(workspaceId, job.id, job.title, slot.start, slot.end, slot.allDay ? 1 : 0, job.description, job.location, revision, now, now, job.departmentKey, ...sent.values),
+    metaStatement(env, job, false, now, sent),
   ]
 }
 export async function createEvent(env: Env, job: Saved, slot: Slot, free: Condition, now: string) { return accepted(await env.CALENDAR_DB.batch(createStatements(env, job, slot, free, now))) }
@@ -211,11 +214,13 @@ export function updateStatements(env: Env, existing: ScheduleRow, job: Saved, sl
   const eventChanged = Boolean(slot) || job.title !== existing.title || job.location !== existing.location || job.description !== existing.description || job.departmentKey !== existing.department_key
   // Status, crew and notes are dispatch-only: they leave the calendar event (and so the CRM and the AccuLynx fingerprint) alone.
   if (!eventChanged) return [metaStatement(env, job, false, now, free)]
-  const workspaceId = employeeWorkspace(env); const revision = existing.revision + 1; const done = written(env, job.id, revision, now)
+  const workspaceId = employeeWorkspace(env); const revision = existing.revision + 1
   const event = { id: job.id, workspaceId, departmentKey: job.departmentKey, title: job.title, start, end, isAllDay: isAllDay === 1, calendarId: 'team', description: job.description, location: job.location, source: 'calendar', revision, updatedAt: now }
+  const { sent, statement } = announce(env, job.id, 'calendar.event.updated', event, now, both(free, { sql: 'EXISTS (SELECT 1 FROM calendar_events WHERE workspace_id=? AND id=? AND revision=?)', values: [workspaceId, job.id, existing.revision] }))
   return [
-    env.CALENDAR_DB.prepare(`UPDATE calendar_events SET title=?,start_at=?,end_at=?,is_all_day=?,description=?,location=?,source='calendar',revision=?,updated_at=?,department_key=? WHERE workspace_id=? AND id=? AND revision=? AND ${free.sql}`).bind(job.title, start, end, isAllDay, job.description, job.location, revision, now, job.departmentKey, workspaceId, job.id, existing.revision, ...free.values),
-    outboxWhen(env, job.id, 'calendar.event.updated', event, now, done), metaStatement(env, job, false, now, done),
+    statement,
+    env.CALENDAR_DB.prepare(`UPDATE calendar_events SET title=?,start_at=?,end_at=?,is_all_day=?,description=?,location=?,source='calendar',revision=?,updated_at=?,department_key=? WHERE workspace_id=? AND id=? AND ${sent.sql}`).bind(job.title, start, end, isAllDay, job.description, job.location, revision, now, job.departmentKey, workspaceId, job.id, ...sent.values),
+    metaStatement(env, job, false, now, sent),
   ]
 }
 /** Nothing is written when somebody saved this job since `existing` was read, a status or a note included. */
@@ -226,9 +231,6 @@ export async function removeJob(env: Env, existing: { row: ScheduleRow } | { req
   const workspaceId = employeeWorkspace(env); const id = 'row' in existing ? existing.row.id : existing.request.id
   const drop = (when: Condition) => env.CALENDAR_DB.prepare(`DELETE FROM dispatch_jobs WHERE workspace_id=? AND id=? AND ${when.sql}`).bind(workspaceId, id, ...when.values)
   if ('request' in existing) return accepted(await env.CALENDAR_DB.batch([drop(requestUnchanged(env, existing.request))]))
-  const same = unchanged(env, existing.row); const gone = noEvent(env, id)
-  return accepted(await env.CALENDAR_DB.batch([
-    env.CALENDAR_DB.prepare(`DELETE FROM calendar_events WHERE workspace_id=? AND id=? AND ${same.sql}`).bind(workspaceId, id, ...same.values),
-    outboxWhen(env, id, 'calendar.event.deleted', { id, workspaceId, departmentKey: existing.row.department_key, revision: existing.row.revision + 1, updatedAt: now }, now, gone), drop(gone),
-  ]))
+  const { sent, statement } = announce(env, id, 'calendar.event.deleted', { id, workspaceId, departmentKey: existing.row.department_key, revision: existing.row.revision + 1, updatedAt: now }, now, unchanged(env, existing.row))
+  return accepted(await env.CALENDAR_DB.batch([statement, deleteEvent(env, id, sent), drop(sent)]))
 }

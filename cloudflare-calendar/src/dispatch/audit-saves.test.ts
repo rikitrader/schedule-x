@@ -71,6 +71,21 @@ it('C2 Mozaico: the second of two people saving one event is told, and nothing i
   expect((await office('DELETE', `${path}?revision=3`)).status).toBe(204)
 })
 
+it('C2 in the very same millisecond the refused save leaves nothing behind: no note, no status, no message to the CRM', async () => {
+  vi.useFakeTimers({ toFake: ['Date'], now: new Date('2027-01-04T18:00:00Z') }); const timing = (date: string) => ({ date, time: 540, minutes: 60 })
+  const cases: Array<[unknown, (send: ReturnType<typeof as>, path: string) => Promise<{ status: number }>, (send: ReturnType<typeof as>, path: string) => Promise<{ status: number }>]> = [
+    [timing(DAY), (s, p) => s('PUT', p, { title: 'First' }), (s, p) => s('PUT', p, { title: 'Second', status: 'Confirmed' })],
+    [null, (s, p) => s('PUT', p, { timing: timing(DAY) }), (s, p) => s('PUT', p, { timing: timing('2027-03-03'), urgent: true })],
+    [timing(DAY), (s, p) => s('DELETE', p), (s, p) => s('PUT', p, { timing: null })],
+    [timing(DAY), (s, p) => s('DELETE', p), (s, p) => s('DELETE', p)],
+  ]
+  for (const [i, [start, first, second]] of cases.entries()) {
+    const on = makeEnv(); const office = as(on, 'office'); const made = (await office('POST', '/api/dispatch/jobs', job('Lee', DAY, { timing: start }))).body.job; const path = `/api/dispatch/jobs/${made.id}`; let after = ''
+    const state = () => JSON.stringify([rows(on, 'SELECT * FROM calendar_events'), rows(on, 'SELECT * FROM dispatch_jobs'), rows(on, 'SELECT id FROM calendar_webhook_outbox ORDER BY id')])
+    between(on, async () => { expect((await first(as(on, 'owner'), path)).status).toBeLessThan(300); after = state() }); expect((await second(office, path)).status, String(i)).toBe(409); expect(state(), String(i)).toBe(after)
+  }
+})
+
 it('C4 a job deleted on the board does not come back with a late CRM copy; a newer one from the CRM does', async () => {
   for (const extra of [{}, mozaico]) {
     const on = makeEnv(extra); const office = as(on, 'office'); const board = !('HUB_PROJECT' in extra)

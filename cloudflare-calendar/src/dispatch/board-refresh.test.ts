@@ -19,6 +19,7 @@ it.each([true, false])('clears stale dispatch data and retries a failed refresh 
     body: { dataset: {} }, createElement: element, getElementById: get,
     addEventListener: vi.fn(), querySelectorAll: () => [],
   })
+  vi.stubGlobal('window', { addEventListener: vi.fn() })
   vi.stubGlobal('matchMedia', () => ({ matches: phone }))
   vi.stubGlobal('setInterval', (fn: () => void) => { refresh = fn })
   const board = { jobs: [], requests: [], crews: [] }

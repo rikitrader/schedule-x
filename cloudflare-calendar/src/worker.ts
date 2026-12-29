@@ -11,7 +11,7 @@ import { brandAsset, WCPR_RED, wcprHead, wcprIcon, wcprLogo } from './brand'
 import { EVENT_WRITE_PATH, dispatchBoard, handleAdmin, handleEmployeeApi, type EventDeps } from './departments'
 import { hubConfigured, hubDeniedPage, hubFixUrl, hubHome, hubIdentity, hubLoginRedirect, hubRequired, pendingReturn } from './hub'
 import { isMessageKey, t, type Locale } from './i18n'
-import { changedMeanwhile, copyGone, copyWritten, outdated } from './same-copy'
+import { changedMeanwhile, outdated, sameCopy } from './same-copy'
 import { deletedHere } from './tombstone'
 import { brandName, crmHost, employeeMode, employeeWorkspace, isDefaultTenant, locale, serviceName, timezone, wcprKit, type Env } from './tenant'
 import { EVENT_ORDER, eventPage, pageOf } from './event-pages'
@@ -70,7 +70,7 @@ async function updateEvent(request: Request, env: Env, id: string, ctx: Executio
   const body = await readJson(request); const input = validateEvent(body); const workspaceId = workspaceForRequest(request, true); const existing = await env.CALENDAR_DB.prepare('SELECT revision FROM calendar_events WHERE workspace_id=? AND id=?').bind(workspaceId, id).first<{ revision: number }>(); if (!existing) return error('Evento no encontrado.', 404)
   if (outdated((body as { revision?: unknown }).revision, existing.revision)) return changedMeanwhile(env)
   const revision = Number(existing.revision) + 1; const now = new Date().toISOString(); const event = { id, workspaceId, ...input, source: 'calendar', revision, updatedAt: now }
-  const results = await env.CALENDAR_DB.batch([env.CALENDAR_DB.prepare(`UPDATE calendar_events SET title=?,start_at=?,end_at=?,is_all_day=?,calendar_id=?,description=?,location=?,source='calendar',revision=?,updated_at=? WHERE workspace_id=? AND id=? AND revision=?`).bind(input.title, input.start, input.end, input.isAllDay ? 1 : 0, input.calendarId, input.description, input.location, revision, now, workspaceId, id, existing.revision), outboxStatement(env, workspaceId, id, 'calendar.event.updated', { event }, now, copyWritten(workspaceId, id, revision, now))])
+  const results = await env.CALENDAR_DB.batch([outboxStatement(env, workspaceId, id, 'calendar.event.updated', { event }, now, sameCopy(workspaceId, id, existing.revision)), env.CALENDAR_DB.prepare(`UPDATE calendar_events SET title=?,start_at=?,end_at=?,is_all_day=?,calendar_id=?,description=?,location=?,source='calendar',revision=?,updated_at=? WHERE workspace_id=? AND id=? AND revision=?`).bind(input.title, input.start, input.end, input.isAllDay ? 1 : 0, input.calendarId, input.description, input.location, revision, now, workspaceId, id, existing.revision)])
   if (!Number(results[0].meta.changes)) return changedMeanwhile(env)
   ctx.waitUntil(drainWebhookOutbox(env)); const row = await env.CALENDAR_DB.prepare('SELECT * FROM calendar_events WHERE workspace_id=? AND id=?').bind(workspaceId, id).first(); return json({ event: eventFromRow(row as EventRow) })
 }
@@ -79,7 +79,7 @@ async function deleteEvent(env: Env, workspaceId: string, id: string, ctx: Execu
   const existing = await env.CALENDAR_DB.prepare('SELECT revision FROM calendar_events WHERE workspace_id=? AND id=?').bind(workspaceId, id).first<{ revision: number }>(); if (!existing) return error('Evento no encontrado.', 404)
   if (outdated(seen, existing.revision)) return changedMeanwhile(env)
   const now = new Date().toISOString(); const payload = { event: { id, workspaceId, revision: Number(existing.revision) + 1, updatedAt: now } }
-  const results = await env.CALENDAR_DB.batch([env.CALENDAR_DB.prepare('DELETE FROM calendar_events WHERE workspace_id=? AND id=? AND revision=?').bind(workspaceId, id, existing.revision), outboxStatement(env, workspaceId, id, 'calendar.event.deleted', payload, now, copyGone(workspaceId, id))])
+  const results = await env.CALENDAR_DB.batch([outboxStatement(env, workspaceId, id, 'calendar.event.deleted', payload, now, sameCopy(workspaceId, id, existing.revision)), env.CALENDAR_DB.prepare('DELETE FROM calendar_events WHERE workspace_id=? AND id=? AND revision=?').bind(workspaceId, id, existing.revision)])
   if (!Number(results[0].meta.changes)) return changedMeanwhile(env)
   ctx.waitUntil(drainWebhookOutbox(env)); return new Response(null, { status: 204 })
 }

@@ -24,6 +24,7 @@ type ApiEvent = {
   description: string
   location: string
   departmentKey?: string
+  revision?: number
 }
 
 type Role = 'viewer' | 'operator' | 'manager'
@@ -60,6 +61,7 @@ const toast = $('#toast')
 let authenticated = false
 let events = new Map<string, ApiEvent>()
 let activeWorkspace = 'public'
+let openRevision: number | undefined // the copy the open form shows: an older one is not saved over a newer
 let session: Session = { authenticated: false }
 
 function eventApi(path = '') {
@@ -147,8 +149,10 @@ async function request<T>(url: string, init: RequestInit = {}): Promise<T> {
   if (!response.ok) {
     // The hub gate answers 401 once the hub session is gone; reloading lets it send the browser to the hub.
     if (response.status === 401 && hubRequired) location.reload()
-    const body = await response.json().catch(() => ({ error: `HTTP ${response.status}` })) as { error?: string; hub?: string }
+    const body = await response.json().catch(() => ({ error: `HTTP ${response.status}` })) as { error?: string; hub?: string; changed?: boolean }
     if (body.hub && /^https:\/\//u.test(body.hub)) hubTarget = body.hub
+    // Somebody saved this event first: read the newest copies, so opening it again shows theirs.
+    if (response.status === 409 && body.changed) void loadEvents().catch((caught) => console.error('reload_failed', message(caught)))
     throw new Error(body.error || `HTTP ${response.status}`)
   }
   return response.status === 204 ? (undefined as T) : response.json() as Promise<T>
@@ -225,10 +229,14 @@ async function loadEvents() {
     eventsService.set([])
     return
   }
-  const data = await request<{ events: ApiEvent[] }>(eventApi())
-  events = new Map(data.events.map((event) => [event.id, event]))
+  const all: ApiEvent[] = []
+  for (let after: string | undefined, path = eventApi(); ;) {
+    const page = await request<{ events: ApiEvent[]; next?: string }>(after ? `${path}${path.includes('?') ? '&' : '?'}after=${encodeURIComponent(after)}` : path)
+    all.push(...page.events); after = page.next; if (!after) break
+  }
+  events = new Map(all.map((event) => [event.id, event]))
   // One unreadable row must not take the whole calendar down.
-  eventsService.set(data.events.flatMap((event) => {
+  eventsService.set(all.flatMap((event) => {
     try { return [toCalendarEvent(event)] } catch (caught) { console.error('event_skipped', event.id, message(caught)); return [] }
   }))
 }
@@ -249,6 +257,7 @@ function openNew(start = Temporal.Now.zonedDateTimeISO(timezone).round({ smalles
     fillDepartments(eventDepartment, writableDepartments(), false)
     eventDepartment.value = writableDepartments().some((department) => department.key === departmentPicker.value) ? departmentPicker.value : writableDepartments()[0]?.key || ''
   }
+  openRevision = undefined
   ;($('#event-id') as HTMLInputElement).value = ''
   ;($('#event-title') as HTMLInputElement).value = ''
   ;($('#event-start') as HTMLInputElement).value = start.toPlainDateTime().toString({ smallestUnit: 'minute' })
@@ -276,6 +285,7 @@ function openEvent(event: ApiEvent) {
     fillDepartments(eventDepartment, choices, false)
     eventDepartment.value = event.departmentKey || ''
   }
+  openRevision = event.revision
   ;($('#event-id') as HTMLInputElement).value = event.id
   ;($('#event-title') as HTMLInputElement).value = event.title
   ;($('#event-start') as HTMLInputElement).value = dateTimeInput(event.start)
@@ -346,6 +356,7 @@ $('#event-form').addEventListener('submit', async (event) => {
     location: ($('#event-location') as HTMLInputElement).value,
     description: ($('#event-description') as HTMLTextAreaElement).value,
     ...(employeeMode ? { departmentKey: eventDepartment.value } : {}),
+    ...(id && openRevision !== undefined ? { revision: openRevision } : {}),
   }
   try {
     const saved = await request<{ event: ApiEvent }>(id ? eventApi(`/${id}`) : eventApi(), { method: id ? 'PUT' : 'POST', body: JSON.stringify(payload) })
@@ -360,7 +371,7 @@ $('#delete-event').addEventListener('click', async () => {
   const id = ($('#event-id') as HTMLInputElement).value
   if (!id || !window.confirm(text('confirmDelete'))) return
   try {
-    await request(eventApi(`/${id}`), { method: 'DELETE' })
+    const path = eventApi(`/${id}`); await request(openRevision === undefined ? path : `${path}${path.includes('?') ? '&' : '?'}revision=${openRevision}`, { method: 'DELETE' })
     events.delete(id)
     eventsService.remove(id)
     eventDialog.close()

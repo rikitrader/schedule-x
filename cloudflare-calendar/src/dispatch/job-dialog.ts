@@ -1,8 +1,8 @@
-import { ApiError, api, closePanel, openPanel, panelError, toast, type Department } from './client'
+import { ApiError, api, closePanel, holdText, openPanel, panelError, toast, type Department } from './client'
 import { CLOSEOUT, SERVICES, STATUSES, clock, shortDate, type Job, type Opening, type Status } from './rules'
 import { esc, icon } from './view'
 
-export type DialogContext = { departments: Department[]; crews: string[]; canEdit(department: string): boolean; canLead(department: string): boolean; onSaved(job: Job | null, openJob?: string): void }
+export type DialogContext = { departments: Department[]; crews: string[]; canEdit(department: string): boolean; canLead(department: string): boolean; onSaved(job: Job | null, openJob?: string): void; /** The job as it is now, from the server. null = it is gone. */ latest(job: Job): Promise<Job | null> }
 export type Prefill = Partial<Pick<Job, 'title' | 'location' | 'service' | 'urgent' | 'notes' | 'date' | 'time' | 'assignee'>> & { hint?: string }
 
 const NEXT: Partial<Record<Status, { to: Status; label: string }>> = {
@@ -21,6 +21,11 @@ export function updateText(job: { service: string; location: string; status: str
   const state = job.status === 'Canceled' ? 'canceled' : job.date ? `${job.status.toLowerCase()}${when}` : 'waiting for a date'
   return `WCPR: ${job.service} at ${where} is ${state}. Please reply with any questions.`
 }
+
+type Typed = Record<string, string>
+const FIELD: Record<string, string> = { title: 'Job', location: 'Address', service: 'Service', assignee: 'Assigned to', jobNumber: 'Job number', date: 'First day', lastDate: 'Last day', time: 'Start', minutes: 'Minutes', status: 'Status', departmentKey: 'Department', urgent: 'Urgent', notes: 'Field notes' }
+/** The fields somebody changed since the form opened, in words: "Status: Confirmed; Field notes: call first". */
+export const typedText = (now: Typed, before: Typed) => Object.keys(now).filter((name) => now[name] !== before[name]).map((name) => `${FIELD[name] ?? name}: ${now[name] || '(empty)'}`).join('; ')
 
 export function jobDialog(ctx: DialogContext, job: Job | null, prefill: Prefill = {}) {
   const writable = ctx.departments.filter((d) => ctx.canEdit(d.key)); const department = job?.departmentKey ?? (writable.find((d) => d.key === 'operations') ?? writable[0])?.key ?? ''
@@ -71,8 +76,17 @@ export function jobDialog(ctx: DialogContext, job: Job | null, prefill: Prefill 
       if (job && saved?.job?.id === job.id && saved.job.version) version = saved.job.version
       toast(message); return { job: saved?.job ?? null }
     }
-    catch (caught) { if (caught instanceof ApiError && caught.duplicate) offerDuplicate(caught); else if (caught instanceof ApiError && caught.needsReason) offerReason(caught, method, path, body, message); else if (caught instanceof ApiError && caught.offDay && method !== 'DELETE') offerOffDay(caught, method, path, body, message); else panelError((caught as Error).message); return null }
+    catch (caught) { if (caught instanceof ApiError && caught.changed && job) offerLatest(caught); else if (caught instanceof ApiError && caught.duplicate) offerDuplicate(caught); else if (caught instanceof ApiError && caught.needsReason) offerReason(caught, method, path, body, message); else if (caught instanceof ApiError && caught.offDay && method !== 'DELETE') offerOffDay(caught, method, path, body, message); else panelError((caught as Error).message); return null }
     finally { buttons.forEach((button) => { button.disabled = false }) }
+  }
+  // Somebody saved this job first. Nothing typed here is lost: it comes along, as a note above the newest copy.
+  function offerLatest(found: ApiError) {
+    panelError(found.message); const box = document.createElement('span'); box.className = 'choice'; box.innerHTML = '<button type="button">Show the job as it is now</button>'; document.getElementById('modal-error')!.insertAdjacentElement('beforeend', box)
+    const button = box.querySelector('button')!; button.onclick = async () => {
+      button.disabled = true; const mine = typedText(values(), opened)
+      try { const now = await ctx.latest(job!); if (!now) return panelError('This job is not on the calendar any more. Copy what you typed before you close this.'); ctx.onSaved(null); jobDialog(ctx, now, mine ? { hint: `Not saved yet. You typed: ${mine}` } : {}) }
+      catch (caught) { panelError((caught as Error).message) }
+    }
   }
   function offerDuplicate(found: ApiError) {
     panelError(found.message); const box = document.createElement('span'); box.className = 'choice'; box.innerHTML = '<button type="button">Open that one</button><button type="button">Add anyway</button>'; document.getElementById('modal-error')!.insertAdjacentElement('beforeend', box)
@@ -122,9 +136,12 @@ export function jobDialog(ctx: DialogContext, job: Job | null, prefill: Prefill 
   field('service').addEventListener('change', () => { root.querySelector<HTMLElement>('#job-number')!.hidden = !NEEDS_JOB.includes(field('service').value) })
   form.onsubmit = (event) => { event.preventDefault(); void submit() }
   // Closeout ticks save by themselves; everything else typed here waits for Save.
-  const typed = () => JSON.stringify([...root.querySelectorAll<HTMLInputElement>('input:not([data-closeout]),select,textarea')].map((input) => (input.type === 'checkbox' ? input.checked : input.value))); const opened = typed()
+  const values = (): Typed => Object.fromEntries([...form.querySelectorAll<HTMLInputElement>('input[name],select[name],textarea[name]')].map((input) => [input.name, input.type === 'checkbox' ? (input.checked ? 'yes' : 'no') : input.value]))
+  const opened = values(); const typed = () => typedText(values(), opened) !== ''
+  // A draft read from a message, or a note about text not saved yet, is worth keeping too.
+  holdText(() => edit && (typed() || (!job && Boolean(prefill.title)) || Boolean(job && prefill.hint)))
   on('#next-step', async () => {
-    if (prefill.date !== undefined || typed() !== opened) return panelError('Save your changes first. This button saves only the status.')
+    if (prefill.date !== undefined || typed()) return panelError('Save your changes first. This button saves only the status.')
     const result = await send('PUT', `/jobs/${encodeURIComponent(job!.id)}`, { status: next!.to, ...(version ? { baseVersion: version } : {}) }, `${job!.title}: ${next!.to}`); if (result?.job) { ctx.onSaved(result.job); jobDialog(ctx, result.job) }
   })
   root.querySelectorAll<HTMLInputElement>('[data-closeout]').forEach((box) => { box.onchange = async () => { const result = await send('PUT', `/jobs/${encodeURIComponent(job!.id)}`, { closeout: { [box.dataset.closeout!]: box.checked }, ...(version ? { baseVersion: version } : {}) }, 'Closeout updated.'); if (result) ctx.onSaved(result.job); else box.checked = !box.checked } })

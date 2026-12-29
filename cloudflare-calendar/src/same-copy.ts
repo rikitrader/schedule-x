@@ -7,5 +7,5 @@ import { json } from './util'
 // copy it shows. An older one is refused instead of overwriting the newer. A caller that sends no number works as before.
 export const outdated = (seen: unknown, current: number) => seen !== undefined && seen !== null && Number(seen) !== Number(current)
 export const changedMeanwhile = (env: Env) => json({ error: t(locale(env), 'changedMeanwhile'), changed: true }, 409)
-export const copyWritten = (workspaceId: string, id: string, revision: number, now: string) => ({ sql: 'EXISTS (SELECT 1 FROM calendar_events WHERE workspace_id=? AND id=? AND revision=? AND updated_at=?)', values: [workspaceId, id, revision, now] as unknown[] })
-export const copyGone = (workspaceId: string, id: string) => ({ sql: 'NOT EXISTS (SELECT 1 FROM calendar_events WHERE workspace_id=? AND id=?)', values: [workspaceId, id] as unknown[] })
+/** Both statements of a change carry this and run in one transaction, the CRM message first: together or not at all. */
+export const sameCopy = (workspaceId: string, id: string, revision: number) => ({ sql: 'EXISTS (SELECT 1 FROM calendar_events WHERE workspace_id=? AND id=? AND revision=?)', values: [workspaceId, id, revision] as unknown[] })
