@@ -75,6 +75,12 @@ describe('board saves', () => {
     expect(clash.status).toBe(409); expect(clash.body.error).toContain('already has First')
   })
 
+  it('shows a long reason to the end, not cut in the middle of a word', async () => {
+    const why = `No work order is scheduled for this day (${'WO-9009-1 starts another day with Crew A, '.repeat(6)}). Book that crew here`
+    const r = await dispatch('office', 'POST', '/jobs', job('Reroof', '2027-03-02', 540, { service: 'Installation', acculynxJobId: 'acx-9' }), makeEnv(readiness({ ok: false, needsMaterial: true, reasons: [why], earliest: null, exception: null, workOrders: ['WO-9'] })))
+    expect(r.status).toBe(409); expect(r.body.error).toContain('Book that crew here')
+  })
+
   it('blocks a dated install when material is not ready, with the earliest date', async () => {
     const blocked = makeEnv(readiness({ ok: false, needsMaterial: true, reasons: ['PO-77 not delivered'], earliest: '2027-03-09', exception: null, workOrders: ['WO-9'] }))
     const r = await dispatch('office', 'POST', '/jobs', job('Reroof', '2027-03-02', 540, { service: 'Installation', acculynxJobId: 'acx-9' }), blocked)
