@@ -16,7 +16,7 @@ import * as store from './store'
 const DRAFTS_PER_HOUR = 60
 const ID = /^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,191}$/u
 const DATE = /^\d{4}-\d{2}-\d{2}$/u
-const CHANGED = 'Someone else just changed this job. Close it, open it again and redo your change.'
+const changed = () => json({ error: 'Someone else just changed this job, so nothing was saved. Look at it again, then redo your change.', changed: true }, 409)
 
 const MAX_DAYS = 14 // Work Orders takes up to 14 days in one request
 /** `time: null` = all day, over `days` days in a row (a roof of several days). */
@@ -160,6 +160,12 @@ async function hold(env: Env, principal: Principal, h: HoldInput, now: string): 
   return json({ error: outcome.message, ...(outcome.kind === 'refused' ? { refused: true } : {}) }, outcome.kind === 'refused' ? 409 : 503)
 }
 
+/** Work Orders took the crew off these days already, so the board has to follow even if somebody saved a note meanwhile: tried again on the job as it is now. */
+async function onLatest(env: Env, id: string, write: (latest: store.ScheduleRow) => Promise<boolean>) {
+  for (let tries = 0; tries < 3; tries += 1) { const latest = await store.findScheduled(env, id); if (!latest) return false; if (await write(latest)) return true }
+  return false
+}
+
 async function save(request: Request, env: Env, ctx: ExecutionContext, principal: Principal, deps: EventDeps, id: string | null) {
   const body = await deps.readJson(request); const input = parseInput(env, body); const now = new Date().toISOString(); const workspaceId = employeeWorkspace(env)
   const row = id ? await store.findScheduled(env, id) : null; const waiting = id && !row ? await store.findRequest(env, id) : null
@@ -167,7 +173,7 @@ async function save(request: Request, env: Env, ctx: ExecutionContext, principal
   if (id && (!from || !principal.roles.has(from))) return error('Job not found.', 404)
   const before = row ? store.jobFromRow(row, timezone(env)) : waiting ? store.jobFromRequest(waiting) : null
   // Someone saved this job after the editor opened it: refuse rather than overwrite their change.
-  if (before && input.baseVersion !== undefined && input.baseVersion !== before.version) return error(CHANGED, 409)
+  if (before && input.baseVersion !== undefined && input.baseVersion !== before.version) return changed()
   if (!before && (!input.title || input.timing === undefined)) throw new ClientError('Add the job or customer name and a date, or leave the date blank for a request.')
   const departmentKey = input.departmentKey ?? from ?? requestedDepartment(env, body)
   if (!roleAtLeast(principal.roles.get(departmentKey), 'operator') || (from && !roleAtLeast(principal.roles.get(from), 'operator'))) return error('You can look at this department but not change it.', 403)
@@ -200,7 +206,7 @@ async function save(request: Request, env: Env, ctx: ExecutionContext, principal
   }
   if (!id) await deps.ensureWorkspace(env, workspaceId, brandName(env), 'crm')
 
-  let ok: boolean; const gates: string[] = []
+  let ok: boolean; const gates: string[] = []; let logged = false // a cancel Work Orders already wrote down and acted on
   const wasProduction = approvalOn(env) && before !== null && await productionOf(env, before, row?.description ?? '')
   const isNowProduction = approvalOn(env) && await productionOf(env, { departmentKey: job.departmentKey, service: afterService(job), serviceGuessed: job.service === null, acculynxJobId: job.acculynxJobId, assignee: job.assignee ?? before?.assignee ?? '' }, job.description)
   const gated = wasProduction || isNowProduction
@@ -209,8 +215,9 @@ async function save(request: Request, env: Env, ctx: ExecutionContext, principal
     return error(`"${job.title}" for ${assignee} sounds like crew work, but the service says ${job.service}. Choose Installation or Repair so it goes for approval. If it really is an inspection, put the word inspection in the name.`, 409)
   if (toRequest) {
     // Taking a production job off the schedule frees its crew: a cancel, logged in Work Orders, then applied.
-    if (gated && row && before!.status !== 'Canceled') { const held = await hold(env, principal, { kind: 'cancel', before, job, schedule: scheduleOf(before!), source: input.source, reason: input.reason, eventId: row.id, gates }, now); if (held) return held }
-    ok = await store.saveRequest(env, job, now, row ?? undefined)
+    if (gated && row && before!.status !== 'Canceled') { const held = await hold(env, principal, { kind: 'cancel', before, job, schedule: scheduleOf(before!), source: input.source, reason: input.reason, eventId: row.id, gates }, now); if (held) return held; logged = true }
+    ok = await store.saveRequest(env, job, now, row ?? undefined, waiting)
+    if (!ok && logged) ok = await onLatest(env, jobId, (latest) => store.saveRequest(env, job, now, latest))
     if (ok && row) await clearForCanceled(env, jobId, now) // off the schedule: nothing still waiting may put it back
   } else {
     const picked = !timing ? null : timing.time === null ? store.allDaySlot(env, timing.date, timing.days) : store.slotFor(env, timing.date, timing.time, timing.minutes)
@@ -227,7 +234,7 @@ async function save(request: Request, env: Env, ctx: ExecutionContext, principal
     const held = slot ?? (row ? { startTs: row.start_ts, endTs: row.end_ts, allDay: row.is_all_day === 1 } : null)
     // Old back-to-back bookings stay editable: only a new time, a new person or a restored job has to find room.
     const needsRoom = status !== 'Canceled' && (slot !== null || assignee !== before?.assignee || before?.status === 'Canceled')
-    const free = store.slotFree(env, jobId, assignee, needsRoom ? held : null)
+    const free = store.both(store.slotFree(env, jobId, assignee, needsRoom ? held : null), waiting ? store.requestUnchanged(env, waiting) : store.ALWAYS)
     if (gated) {
       const kind = status === 'Canceled' ? (row && before!.status !== 'Canceled' ? 'cancel' : null) : !row || before!.status === 'Canceled' ? 'book' : 'move'
       // Any change that touches the schedule or what makes the job production (crew, service, department, AccuLynx link),
@@ -238,13 +245,14 @@ async function save(request: Request, env: Env, ctx: ExecutionContext, principal
         // A crew clash is answered now; Work Orders only sees changes that could be applied.
         if (kind !== 'cancel' && needsRoom && held && assignee) { const clash = await store.clashMessage(env, jobId, assignee, held, (key) => principal.roles.has(key)); if (clash) return error(clash, 409) }
         const schedule = timing && kind !== 'cancel' ? { date: timing.date, days: timing.days, time: timing.time, minutes: timing.minutes } : scheduleOf(before!)
-        const answer = await hold(env, principal, { kind: kind!, before, job, schedule, source: input.source, reason: input.reason, eventId: row?.id ?? null, gates, offDay: offDay ? input.offDay ?? null : null }, now); if (answer) return answer
+        const answer = await hold(env, principal, { kind: kind!, before, job, schedule, source: input.source, reason: input.reason, eventId: row?.id ?? null, gates, offDay: offDay ? input.offDay ?? null : null }, now); if (answer) return answer; logged = kind === 'cancel'
       }
     }
     ok = row ? await store.updateEvent(env, row, job, slot, free, now) : await store.createEvent(env, job, slot!, free, now)
+    if (!ok && logged) ok = await onLatest(env, jobId, (latest) => store.updateEvent(env, latest, job, slot, free, now))
     if (!ok && needsRoom && held && assignee) { const clash = await store.clashMessage(env, jobId, assignee, held, (key) => principal.roles.has(key)); if (clash) return error(clash, 409) }
   }
-  if (!ok) return error(CHANGED, 409)
+  if (!ok) return changed()
   if (row && status === 'Canceled' && before!.status !== 'Canceled') await clearForCanceled(env, jobId, now)
   const after = await readJob(env, jobId)
   const changes = [...(before ? [...describe(before, after), ...closeout.notes] : [after.request ? 'New request' : `Booked for ${whenText(after)}`, ...(after.assignee ? [`Assigned to ${after.assignee}`] : []), ...(after.urgent ? ['Urgent'] : [])]), ...gates]
@@ -259,13 +267,17 @@ async function remove(url: URL, env: Env, ctx: ExecutionContext, principal: Prin
   if (row && store.isAccuLynx(row.description)) return error('This job comes from AccuLynx and would come back. Set it to Canceled instead.', 409)
   if (id.startsWith('mail-')) return error('This day was booked by email. Set it to Canceled, or email calendar@ to cancel the whole booking.', 409)
   const before = row ? store.jobFromRow(row, timezone(env)) : store.jobFromRequest(waiting!)
-  const version = url.searchParams.get('version'); if (version !== null && version !== before.version) return error(CHANGED, 409)
+  const version = url.searchParams.get('version'); if (version !== null && version !== before.version) return changed()
+  let logged = false
   // Deleting a booked production job is a cancel: logged in Work Orders first, then applied (never held).
   if (row && approvalOn(env) && before.status !== 'Canceled' && await productionOf(env, before, row.description)) {
     const reason = (url.searchParams.get('reason') ?? '').trim().slice(0, 300); const saved: store.Saved = { id, departmentKey: row.department_key, title: row.title, location: row.location, description: row.description, notes: before.notes, service: before.service, assignee: row.assignee, status: 'Canceled', urgent: before.urgent, closeout: before.closeout, minutes: before.minutes, acculynxJobId: row.acculynx_job_id }
-    const held = await hold(env, principal, { kind: 'cancel', before, job: saved, schedule: scheduleOf(before), source: 'board', reason, eventId: id, gates: [] }, new Date().toISOString()); if (held) return held
+    const held = await hold(env, principal, { kind: 'cancel', before, job: saved, schedule: scheduleOf(before), source: 'board', reason, eventId: id, gates: [] }, new Date().toISOString()); if (held) return held; logged = true
   }
-  const removedAt = new Date().toISOString(); await store.removeJob(env, id, row, removedAt); await clearForCanceled(env, id, removedAt)
+  const removedAt = new Date().toISOString(); let gone = await store.removeJob(env, row ? { row } : { request: waiting! }, removedAt)
+  if (!gone && logged) gone = await onLatest(env, id, (latest) => store.removeJob(env, { row: latest }, removedAt))
+  if (!gone) return changed()
+  await clearForCanceled(env, id, removedAt)
   await audit(env, principal, 'job.deleted', department, id, { title: row?.title ?? waiting!.title, changes: ['Deleted'] })
   ctx.waitUntil(deps.drainWebhookOutbox(env)); return new Response(null, { status: 204 })
 }

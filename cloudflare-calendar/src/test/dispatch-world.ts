@@ -32,6 +32,11 @@ export async function crm(on: TestEnv, method: string, id: string, body?: Record
   return call(on, `${path}${query}`, method, body, { 'x-calendar-timestamp': at, 'x-calendar-request-id': crypto.randomUUID(), 'x-calendar-signature': hex(await hmacBytes(`${at}.${method}.${path}.${await sha256(raw)}`, SECRET)) })
 }
 export const job = (title: string, date: string, extra: Record<string, unknown> = {}) => ({ title, location: '12 Oak St, Glendale, CA 91206', service: 'Inspection', assignee: 'Crew A', departmentKey: 'operations', timing: { date, time: 540, minutes: 60 }, ...extra })
+/** Runs `other` in the gap between the next save's reading and its writing: the moment two people collide. */
+export function between(on: TestEnv, other: () => Promise<unknown>) {
+  const db = on.CALENDAR_DB as any; const batch = db.batch
+  db.batch = async (statements: unknown[]) => { db.batch = batch; await other(); return batch.call(db, statements) }
+}
 export const rows = (on: TestEnv, sql: string, ...values: Array<string | number>) => on.CALENDAR_DB.raw.prepare(sql).all(...values)
 export const count = (on: TestEnv, sql: string, ...values: Array<string | number>) => Number(Object.values(on.CALENDAR_DB.raw.prepare(sql).get(...values) as object)[0])
 

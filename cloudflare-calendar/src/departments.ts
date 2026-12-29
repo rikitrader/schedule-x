@@ -5,6 +5,7 @@ import { handleDispatchApi } from './dispatch/api'
 import { redactMoney } from './dispatch/rules'
 import { hubHome } from './hub'
 import { wcprHead, wcprLogo } from './brand'
+import { changedMeanwhile, copyGone, copyWritten, outdated } from './same-copy'
 import { brandName, employeeMode, employeeWorkspace, locale, wcprKit, type Env } from './tenant'
 import { ClientError, error, escapeHtml, json, requireSameOrigin } from './util'
 
@@ -15,7 +16,7 @@ export interface EventDeps {
   readJson(request: Request): Promise<unknown>
   validateEvent(value: unknown): EventInput
   eventFromRow(row: Record<string, unknown>): Record<string, unknown>
-  outboxStatement(env: Env, workspaceId: string, eventId: string, eventType: string, payload: unknown, now: string): D1PreparedStatement
+  outboxStatement(env: Env, workspaceId: string, eventId: string, eventType: string, payload: unknown, now: string, when?: { sql: string; values: unknown[] }): D1PreparedStatement
   drainWebhookOutbox(env: Env): Promise<void>
   ensureWorkspace(env: Env, workspaceId: string, name?: string, source?: 'local' | 'crm'): Promise<void>
 }
@@ -72,18 +73,22 @@ async function updateDepartmentEvent(request: Request, env: Env, ctx: ExecutionC
   // Events in departments the caller cannot see are reported as missing, never as forbidden.
   if (!existing || !principal.roles.has(existing.department_key)) return deny(env, 'notFound', 404)
   if (!roleAtLeast(principal.roles.get(existing.department_key), 'operator') || !roleAtLeast(principal.roles.get(departmentKey), 'operator')) return deny(env, 'forbidden', 403)
+  if (outdated((body as { revision?: unknown }).revision, existing.revision)) return changedMeanwhile(env)
   const revision = Number(existing.revision) + 1; const now = new Date().toISOString(); const event = { id, workspaceId, departmentKey, ...input, source: 'calendar', revision, updatedAt: now }
-  await env.CALENDAR_DB.batch([env.CALENDAR_DB.prepare(`UPDATE calendar_events SET title=?,start_at=?,end_at=?,is_all_day=?,calendar_id=?,description=?,location=?,source='calendar',revision=?,updated_at=?,department_key=? WHERE workspace_id=? AND id=?`).bind(input.title, input.start, input.end, input.isAllDay ? 1 : 0, input.calendarId, input.description, input.location, revision, now, departmentKey, workspaceId, id), deps.outboxStatement(env, workspaceId, id, 'calendar.event.updated', { event }, now)])
+  const results = await env.CALENDAR_DB.batch([env.CALENDAR_DB.prepare(`UPDATE calendar_events SET title=?,start_at=?,end_at=?,is_all_day=?,calendar_id=?,description=?,location=?,source='calendar',revision=?,updated_at=?,department_key=? WHERE workspace_id=? AND id=? AND revision=?`).bind(input.title, input.start, input.end, input.isAllDay ? 1 : 0, input.calendarId, input.description, input.location, revision, now, departmentKey, workspaceId, id, existing.revision), deps.outboxStatement(env, workspaceId, id, 'calendar.event.updated', { event }, now, copyWritten(workspaceId, id, revision, now))])
+  if (!Number(results[0].meta.changes)) return changedMeanwhile(env)
   await audit(env, principal, 'event.updated', departmentKey, id, existing.department_key === departmentKey ? {} : { movedFrom: existing.department_key }); ctx.waitUntil(deps.drainWebhookOutbox(env))
   const row = await env.CALENDAR_DB.prepare('SELECT * FROM calendar_events WHERE workspace_id=? AND id=?').bind(workspaceId, id).first(); return json({ event: deps.eventFromRow(row as Record<string, unknown>) })
 }
 
-async function deleteDepartmentEvent(env: Env, ctx: ExecutionContext, principal: Principal, id: string, deps: EventDeps) {
+async function deleteDepartmentEvent(env: Env, ctx: ExecutionContext, principal: Principal, id: string, deps: EventDeps, seen: string | null) {
   const workspaceId = employeeWorkspace(env); const existing = await env.CALENDAR_DB.prepare('SELECT revision, department_key FROM calendar_events WHERE workspace_id=? AND id=?').bind(workspaceId, id).first<{ revision: number; department_key: string }>()
   if (!existing || !principal.roles.has(existing.department_key)) return deny(env, 'notFound', 404)
   if (!roleAtLeast(principal.roles.get(existing.department_key), 'operator')) return deny(env, 'forbidden', 403)
+  if (outdated(seen, existing.revision)) return changedMeanwhile(env)
   const now = new Date().toISOString(); const payload = { event: { id, workspaceId, departmentKey: existing.department_key, revision: Number(existing.revision) + 1, updatedAt: now } }
-  await env.CALENDAR_DB.batch([env.CALENDAR_DB.prepare('DELETE FROM calendar_events WHERE workspace_id=? AND id=?').bind(workspaceId, id), deps.outboxStatement(env, workspaceId, id, 'calendar.event.deleted', payload, now)])
+  const results = await env.CALENDAR_DB.batch([env.CALENDAR_DB.prepare('DELETE FROM calendar_events WHERE workspace_id=? AND id=? AND revision=?').bind(workspaceId, id, existing.revision), deps.outboxStatement(env, workspaceId, id, 'calendar.event.deleted', payload, now, copyGone(workspaceId, id))])
+  if (!Number(results[0].meta.changes)) return changedMeanwhile(env)
   await audit(env, principal, 'event.deleted', existing.department_key, id); ctx.waitUntil(deps.drainWebhookOutbox(env)); return new Response(null, { status: 204 })
 }
 
@@ -100,7 +105,7 @@ export async function handleEmployeeApi(request: Request, env: Env, ctx: Executi
   if (wcprKit(env) && url.pathname.startsWith('/api/dispatch/')) return handleDispatchApi(request, env, ctx, deps, principal)
   const match = url.pathname.match(/^\/api\/events\/([A-Za-z0-9][A-Za-z0-9_.:@-]{0,191})$/u)
   if (match && request.method === 'PUT') return updateDepartmentEvent(request, env, ctx, principal, match[1], deps)
-  if (match && request.method === 'DELETE') return deleteDepartmentEvent(env, ctx, principal, match[1], deps)
+  if (match && request.method === 'DELETE') return deleteDepartmentEvent(env, ctx, principal, match[1], deps, url.searchParams.get('revision'))
   return deny(env, 'routeNotFound', 404)
 }
 

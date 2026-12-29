@@ -11,6 +11,8 @@ import { brandAsset, WCPR_RED, wcprHead, wcprIcon, wcprLogo } from './brand'
 import { EVENT_WRITE_PATH, dispatchBoard, handleAdmin, handleEmployeeApi, type EventDeps } from './departments'
 import { hubConfigured, hubDeniedPage, hubFixUrl, hubHome, hubIdentity, hubLoginRedirect, hubRequired, pendingReturn } from './hub'
 import { isMessageKey, t, type Locale } from './i18n'
+import { changedMeanwhile, copyGone, copyWritten, outdated } from './same-copy'
+import { deletedHere } from './tombstone'
 import { brandName, crmHost, employeeMode, employeeWorkspace, isDefaultTenant, locale, serviceName, timezone, wcprKit, type Env } from './tenant'
 import { ClientError, encoder, equalBytes, error, hex, hmacBytes, json, requireSameOrigin, sha256 } from './util'
 
@@ -51,7 +53,8 @@ async function listEvents(request: Request, env: Env) {
   statement += ' ORDER BY start_at ASC LIMIT 5000'; const result = await env.CALENDAR_DB.prepare(statement).bind(...values).all(); return json({ workspaceId, events: result.results.map((row) => eventFromRow(row as EventRow)) })
 }
 
-function outboxStatement(env: Env, workspaceId: string, eventId: string, eventType: string, payload: unknown, now: string) { return env.CALENDAR_DB.prepare(`INSERT INTO calendar_webhook_outbox (id,workspace_id,event_id,event_type,payload_json,status,attempts,next_attempt_at,created_at,updated_at) VALUES (?,?,?,?,?,'pending',0,?,?,?)`).bind(crypto.randomUUID(), workspaceId, eventId, eventType, JSON.stringify(payload), now, now, now) }
+/** `when`: the CRM hears of a change only if the change itself was written. */
+function outboxStatement(env: Env, workspaceId: string, eventId: string, eventType: string, payload: unknown, now: string, when = { sql: '1=1', values: [] as unknown[] }) { return env.CALENDAR_DB.prepare(`INSERT INTO calendar_webhook_outbox (id,workspace_id,event_id,event_type,payload_json,status,attempts,next_attempt_at,created_at,updated_at) SELECT ?,?,?,?,?,'pending',0,?,?,? WHERE ${when.sql}`).bind(crypto.randomUUID(), workspaceId, eventId, eventType, JSON.stringify(payload), now, now, now, ...when.values) }
 
 async function createEvent(request: Request, env: Env, ctx: ExecutionContext) {
   const input = validateEvent(await readJson(request)); const workspaceId = workspaceForRequest(request, true); const id = crypto.randomUUID(); const now = new Date().toISOString(); const event = { id, workspaceId, ...input, source: 'calendar', revision: 1, createdAt: now, updatedAt: now }
@@ -61,16 +64,20 @@ async function createEvent(request: Request, env: Env, ctx: ExecutionContext) {
 }
 
 async function updateEvent(request: Request, env: Env, id: string, ctx: ExecutionContext) {
-  const input = validateEvent(await readJson(request)); const workspaceId = workspaceForRequest(request, true); const existing = await env.CALENDAR_DB.prepare('SELECT revision FROM calendar_events WHERE workspace_id=? AND id=?').bind(workspaceId, id).first<{ revision: number }>(); if (!existing) return error('Evento no encontrado.', 404)
+  const body = await readJson(request); const input = validateEvent(body); const workspaceId = workspaceForRequest(request, true); const existing = await env.CALENDAR_DB.prepare('SELECT revision FROM calendar_events WHERE workspace_id=? AND id=?').bind(workspaceId, id).first<{ revision: number }>(); if (!existing) return error('Evento no encontrado.', 404)
+  if (outdated((body as { revision?: unknown }).revision, existing.revision)) return changedMeanwhile(env)
   const revision = Number(existing.revision) + 1; const now = new Date().toISOString(); const event = { id, workspaceId, ...input, source: 'calendar', revision, updatedAt: now }
-  await env.CALENDAR_DB.batch([env.CALENDAR_DB.prepare(`UPDATE calendar_events SET title=?,start_at=?,end_at=?,is_all_day=?,calendar_id=?,description=?,location=?,source='calendar',revision=?,updated_at=? WHERE workspace_id=? AND id=?`).bind(input.title, input.start, input.end, input.isAllDay ? 1 : 0, input.calendarId, input.description, input.location, revision, now, workspaceId, id), outboxStatement(env, workspaceId, id, 'calendar.event.updated', { event }, now)])
+  const results = await env.CALENDAR_DB.batch([env.CALENDAR_DB.prepare(`UPDATE calendar_events SET title=?,start_at=?,end_at=?,is_all_day=?,calendar_id=?,description=?,location=?,source='calendar',revision=?,updated_at=? WHERE workspace_id=? AND id=? AND revision=?`).bind(input.title, input.start, input.end, input.isAllDay ? 1 : 0, input.calendarId, input.description, input.location, revision, now, workspaceId, id, existing.revision), outboxStatement(env, workspaceId, id, 'calendar.event.updated', { event }, now, copyWritten(workspaceId, id, revision, now))])
+  if (!Number(results[0].meta.changes)) return changedMeanwhile(env)
   ctx.waitUntil(drainWebhookOutbox(env)); const row = await env.CALENDAR_DB.prepare('SELECT * FROM calendar_events WHERE workspace_id=? AND id=?').bind(workspaceId, id).first(); return json({ event: eventFromRow(row as EventRow) })
 }
 
-async function deleteEvent(env: Env, workspaceId: string, id: string, ctx: ExecutionContext) {
+async function deleteEvent(env: Env, workspaceId: string, id: string, ctx: ExecutionContext, seen: string | null) {
   const existing = await env.CALENDAR_DB.prepare('SELECT revision FROM calendar_events WHERE workspace_id=? AND id=?').bind(workspaceId, id).first<{ revision: number }>(); if (!existing) return error('Evento no encontrado.', 404)
+  if (outdated(seen, existing.revision)) return changedMeanwhile(env)
   const now = new Date().toISOString(); const payload = { event: { id, workspaceId, revision: Number(existing.revision) + 1, updatedAt: now } }
-  await env.CALENDAR_DB.batch([env.CALENDAR_DB.prepare('DELETE FROM calendar_events WHERE workspace_id=? AND id=?').bind(workspaceId, id), outboxStatement(env, workspaceId, id, 'calendar.event.deleted', payload, now)])
+  const results = await env.CALENDAR_DB.batch([env.CALENDAR_DB.prepare('DELETE FROM calendar_events WHERE workspace_id=? AND id=? AND revision=?').bind(workspaceId, id, existing.revision), outboxStatement(env, workspaceId, id, 'calendar.event.deleted', payload, now, copyGone(workspaceId, id))])
+  if (!Number(results[0].meta.changes)) return changedMeanwhile(env)
   ctx.waitUntil(drainWebhookOutbox(env)); return new Response(null, { status: 204 })
 }
 
@@ -102,6 +109,7 @@ async function handleInternalApi(request: Request, env: Env) {
     await ensureWorkspace(env, workspaceId, typeof body.workspaceName === 'string' ? body.workspaceName : workspaceId, 'crm')
     // Board time, not the CRM's clock: the AccuLynx sync compares it with its own last run to spot a person's edit.
     if (dispatchBoard(env)) return remember(await crmPut(env, workspaceId, eventId, input, revision, new Date().toISOString()), true)
+    if (await deletedHere(env, workspaceId, eventId, revision)) return remember({ status: 200, body: { conflict: true } }, false)
     await env.CALENDAR_DB.prepare(`INSERT INTO calendar_events (workspace_id,id,title,start_at,end_at,is_all_day,calendar_id,description,location,source,revision,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,'crm',?,?,?) ON CONFLICT(workspace_id,id) DO UPDATE SET title=excluded.title,start_at=excluded.start_at,end_at=excluded.end_at,is_all_day=excluded.is_all_day,calendar_id=excluded.calendar_id,description=excluded.description,location=excluded.location,source='crm',revision=excluded.revision,updated_at=excluded.updated_at WHERE excluded.revision>=calendar_events.revision`).bind(workspaceId, eventId, input.title, input.start, input.end, input.isAllDay ? 1 : 0, input.calendarId, input.description, input.location, revision, now, now).run()
     const row = await env.CALENDAR_DB.prepare('SELECT * FROM calendar_events WHERE workspace_id=? AND id=?').bind(workspaceId, eventId).first(); const responseBody = JSON.stringify({ event: eventFromRow(row as EventRow) }); await env.CALENDAR_DB.prepare('INSERT INTO calendar_service_requests (request_id,workspace_id,method,path,response_status,response_json,received_at) VALUES (?,?,?,?,200,?,?)').bind(requestId, workspaceId, request.method, url.pathname, responseBody, new Date().toISOString()).run(); return new Response(responseBody, { headers: { 'content-type': 'application/json; charset=utf-8' } })
   }
@@ -194,7 +202,7 @@ async function handleApi(request: Request, env: Env, ctx: ExecutionContext) {
   if (url.pathname === '/api/events' && request.method === 'POST') return createEvent(request, env, ctx)
   const match = url.pathname.match(/^\/api\/events\/([A-Za-z0-9][A-Za-z0-9_.:@-]{0,191})$/u)
   if (match && request.method === 'PUT') return updateEvent(request, env, match[1], ctx)
-  if (match && request.method === 'DELETE') return deleteEvent(env, workspaceForRequest(request, true), match[1], ctx)
+  if (match && request.method === 'DELETE') return deleteEvent(env, workspaceForRequest(request, true), match[1], ctx, url.searchParams.get('revision'))
   return error('Ruta no encontrada.', 404)
 }
 

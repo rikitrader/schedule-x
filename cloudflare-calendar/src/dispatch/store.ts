@@ -11,7 +11,7 @@ export type ScheduleRow = {
   service: string | null; status: string; notes: string; urgent: number; closeout_json: string; assignee: string; own_assignee: string | null; start_ts: number; end_ts: number
   updated_at: string; acculynx_job_id: string | null; material_check: string | null
 }
-export type RequestRow = { id: string; department_key: string; title: string; location: string; service: string | null; assignee: string | null; status: string; notes: string; urgent: number; closeout_json: string; minutes: number; created_at: string; acculynx_job_id?: string | null; material_check?: string | null }
+export type RequestRow = { id: string; department_key: string; title: string; location: string; service: string | null; assignee: string | null; status: string; notes: string; urgent: number; closeout_json: string; minutes: number; created_at: string; updated_at?: string; acculynx_job_id?: string | null; material_check?: string | null }
 
 export const isAccuLynx = (description: string) => /\nAccuLynx #[\w-]+$/u.test(`\n${description}`)
 const LOOKBACK = 62 * 86400 // a job longer than two months is not a thing; keeps the range query on the index
@@ -116,6 +116,14 @@ export function unchanged(env: Env, row: ScheduleRow): Condition {
     values: [employeeWorkspace(env), row.id, row.revision, row.updated_at, row.status, row.assignee, row.service, row.acculynx_job_id, row.closeout_json, row.notes, row.urgent, row.material_check],
   }
 }
+/** The same for a request that waits for a date. */
+export function requestUnchanged(env: Env, row: RequestRow): Condition {
+  return {
+    sql: `EXISTS (SELECT 1 FROM dispatch_jobs WHERE workspace_id=? AND id=? AND is_request=1 AND updated_at IS ? AND department_key=? AND title=? AND location=? AND status=? AND assignee IS ? AND service IS ? AND notes=? AND urgent=? AND closeout_json=? AND minutes=?)`,
+    values: [employeeWorkspace(env), row.id, row.updated_at ?? null, row.department_key, row.title, row.location, row.status, row.assignee, row.service, row.notes, row.urgent, row.closeout_json, row.minutes],
+  }
+}
+export const both = (a: Condition, b: Condition): Condition => ({ sql: `(${a.sql}) AND (${b.sql})`, values: [...a.values, ...b.values] })
 export const ALWAYS: Condition = { sql: '1=1', values: [] }
 /** The view's assignee as an assigneeKey(): trimmed, runs of spaces folded, ASCII lowercase. */
 export const ASSIGNEE_SQL = "lower(replace(replace(replace(trim(s.assignee), '    ', ' '), '  ', ' '), '  ', ' '))"
@@ -151,14 +159,16 @@ const outboxWhen = (env: Env, eventId: string, type: string, event: unknown, now
   .bind(crypto.randomUUID(), employeeWorkspace(env), eventId, type, JSON.stringify({ event }), now, now, now, ...when.values)
 
 export const written = (env: Env, id: string, revision: number, now: string): Condition => ({ sql: 'EXISTS (SELECT 1 FROM calendar_events WHERE workspace_id=? AND id=? AND revision=? AND updated_at=?)', values: [employeeWorkspace(env), id, revision, now] })
+const noEvent = (env: Env, id: string): Condition => ({ sql: 'NOT EXISTS (SELECT 1 FROM calendar_events WHERE workspace_id=? AND id=?)', values: [employeeWorkspace(env), id] })
 const accepted = (results: D1Result[]) => Number(results[0].meta.changes) === 1
 
-export async function saveRequest(env: Env, job: Saved, now: string, replaces?: ScheduleRow) {
+/** `replaces`: the booking that goes back to requests; `waiting`: the request as it was read. Either one changed since = nothing is written. */
+export async function saveRequest(env: Env, job: Saved, now: string, replaces?: ScheduleRow, waiting?: RequestRow | null) {
   const workspaceId = employeeWorkspace(env)
-  if (!replaces) return accepted(await env.CALENDAR_DB.batch([metaStatement(env, job, true, now, ALWAYS)]))
-  const gone: Condition = { sql: 'NOT EXISTS (SELECT 1 FROM calendar_events WHERE workspace_id=? AND id=?)', values: [workspaceId, job.id] }
+  if (!replaces) return accepted(await env.CALENDAR_DB.batch([metaStatement(env, job, true, now, waiting ? requestUnchanged(env, waiting) : ALWAYS)]))
+  const same = unchanged(env, replaces); const gone = noEvent(env, job.id)
   return accepted(await env.CALENDAR_DB.batch([
-    env.CALENDAR_DB.prepare('DELETE FROM calendar_events WHERE workspace_id=? AND id=? AND revision=?').bind(workspaceId, job.id, replaces.revision),
+    env.CALENDAR_DB.prepare(`DELETE FROM calendar_events WHERE workspace_id=? AND id=? AND ${same.sql}`).bind(workspaceId, job.id, ...same.values),
     outboxWhen(env, job.id, 'calendar.event.deleted', { id: job.id, workspaceId, departmentKey: replaces.department_key, revision: replaces.revision + 1, updatedAt: now }, now, gone),
     metaStatement(env, job, true, now, gone),
   ]))
@@ -191,11 +201,17 @@ export function updateStatements(env: Env, existing: ScheduleRow, job: Saved, sl
     outboxWhen(env, job.id, 'calendar.event.updated', event, now, done), metaStatement(env, job, false, now, done),
   ]
 }
-export async function updateEvent(env: Env, existing: ScheduleRow, job: Saved, slot: Slot | null, free: Condition, now: string) { return accepted(await env.CALENDAR_DB.batch(updateStatements(env, existing, job, slot, free, now))) }
+/** Nothing is written when somebody saved this job since `existing` was read, a status or a note included. */
+export async function updateEvent(env: Env, existing: ScheduleRow, job: Saved, slot: Slot | null, free: Condition, now: string) { return accepted(await env.CALENDAR_DB.batch(updateStatements(env, existing, job, slot, both(free, unchanged(env, existing)), now))) }
 
-export async function removeJob(env: Env, id: string, existing: ScheduleRow | null, now: string) {
-  const workspaceId = employeeWorkspace(env); const statements: D1PreparedStatement[] = []
-  if (existing) statements.push(env.CALENDAR_DB.prepare('DELETE FROM calendar_events WHERE workspace_id=? AND id=?').bind(workspaceId, id), outboxWhen(env, id, 'calendar.event.deleted', { id, workspaceId, departmentKey: existing.department_key, revision: existing.revision + 1, updatedAt: now }, now, ALWAYS))
-  statements.push(env.CALENDAR_DB.prepare('DELETE FROM dispatch_jobs WHERE workspace_id=? AND id=?').bind(workspaceId, id))
-  await env.CALENDAR_DB.batch(statements)
+/** false = somebody saved the job or the request since it was read, and nothing was deleted. */
+export async function removeJob(env: Env, existing: { row: ScheduleRow } | { request: RequestRow }, now: string) {
+  const workspaceId = employeeWorkspace(env); const id = 'row' in existing ? existing.row.id : existing.request.id
+  const drop = (when: Condition) => env.CALENDAR_DB.prepare(`DELETE FROM dispatch_jobs WHERE workspace_id=? AND id=? AND ${when.sql}`).bind(workspaceId, id, ...when.values)
+  if ('request' in existing) return accepted(await env.CALENDAR_DB.batch([drop(requestUnchanged(env, existing.request))]))
+  const same = unchanged(env, existing.row); const gone = noEvent(env, id)
+  return accepted(await env.CALENDAR_DB.batch([
+    env.CALENDAR_DB.prepare(`DELETE FROM calendar_events WHERE workspace_id=? AND id=? AND ${same.sql}`).bind(workspaceId, id, ...same.values),
+    outboxWhen(env, id, 'calendar.event.deleted', { id, workspaceId, departmentKey: existing.row.department_key, revision: existing.row.revision + 1, updatedAt: now }, now, gone), drop(gone),
+  ]))
 }
