@@ -91,7 +91,7 @@ export async function applyApprovedChange(env: Env, c: ApprovedChange): Promise<
   const token = crypto.randomUUID()
   const live: store.Condition = { sql: "EXISTS (SELECT 1 FROM pending_changes WHERE request_id=? AND apply_token=? AND status='waiting')", values: [c.requestId, token] }
   const base = store.slotFree(env, id, assignee, slot)
-  const snapshot = row ? store.unchanged(env, row) : store.ALWAYS
+  const snapshot = row ? store.unchanged(env, row) : waiting ? store.requestUnchanged(env, waiting) : store.ALWAYS
   const writes = row ? store.updateStatements(env, row, job, slot, live, now) : store.createStatements(env, job, slot, live, now)
   const applied: store.Condition = { sql: "EXISTS (SELECT 1 FROM pending_changes WHERE request_id=? AND apply_token=? AND status='applied')", values: [c.requestId, token] }
   const label = crLabel(c.requestId)

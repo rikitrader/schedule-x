@@ -113,3 +113,39 @@ it('C11 the CRM sending the same copy under a higher number does not make a wait
   expect(await approve('CR-T2', '2027-03-04')).toEqual({ ok: true })
   expect(String(rows(w.on, 'SELECT start_at FROM calendar_events WHERE workspace_id=?', WS)[0].start_at)).toContain('2027-03-04')
 })
+
+it('review 1: a cancel or a move back to requests keeps what somebody else saved meanwhile, also from the full form', async () => {
+  const lates: Array<[Record<string, unknown>, Record<string, unknown>]> = [
+    [{ notes: 'gas leak, call owner', urgent: true }, { notes: 'gas leak, call owner', urgent: 1 }], [{ title: 'Reroof NEW', location: '99 New St' }, { title: 'Reroof NEW', location: '99 New St' }], [{ closeout: { photos: true } }, {}]]
+  for (const act of ['cancel', 'request']) for (const form of [false, true]) for (const [late, kept] of lates) {
+    let during: (() => Promise<unknown>) | null = null
+    const w = syncWorld({ WORKORDERS: { readiness: async () => ({ ok: true, needsMaterial: false, reasons: [], earliest: null, exception: null, workOrders: [] }), requestSchedule: async (q: any) => { await during?.(); return q.kind === 'cancel' ? { id: null, status: 'applied_immediately', message: '' } : { id: 'CR-T1', status: 'waiting', message: '' } } } })
+    const office = as(w.on, 'office'); await office('POST', '/api/dispatch/jobs', job('Reroof', DAY, { service: 'Installation', reason: 'new job' }))
+    await applyApprovedChange(w.on, { requestId: 'CR-T1', boardEventId: null, date: DAY, days: 1, time: 540, minutes: 60, assignee: 'Crew A', service: 'Installation' })
+    const was = (await office('GET', `/api/dispatch/board?from=${DAY}&to=${DAY}`)).body.jobs[0]; const path = `/api/dispatch/jobs/${was.id}`
+    during = async () => { during = null; expect((await as(w.on, 'owner')('PUT', path, { ...late, reason: 'fix' })).status).toBe(200) }
+    const all = form ? { title: was.title, location: was.location, service: was.service, assignee: was.assignee, status: was.status, departmentKey: was.departmentKey, urgent: was.urgent, notes: was.notes } : {}
+    expect((await office('PUT', path, { ...all, ...(act === 'cancel' ? { status: 'Canceled' } : { timing: null }), reason: 'not needed', baseVersion: was.version })).status).toBe(200)
+    const [saved] = rows(w.on, `SELECT title,location,notes,urgent,closeout_json,status FROM ${act === 'cancel' ? 'dispatch_schedule' : 'dispatch_jobs'}`) as Array<Record<string, unknown>>
+    expect(saved, JSON.stringify([act, form, late])).toMatchObject({ ...kept, status: act === 'cancel' ? 'Canceled' : 'Scheduled' }); if (late.closeout) expect(JSON.parse(String(saved.closeout_json))).toHaveProperty('photos')
+  }
+})
+
+it('review 1: what this person typed with the cancel still wins over the older text', async () => {
+  let during: (() => Promise<unknown>) | null = null
+  const w = syncWorld({ WORKORDERS: { readiness: async () => ({ ok: true, needsMaterial: false, reasons: [], earliest: null, exception: null, workOrders: [] }), requestSchedule: async (q: any) => { await during?.(); return q.kind === 'cancel' ? { id: null, status: 'applied_immediately', message: '' } : { id: 'CR-T1', status: 'waiting', message: '' } } } })
+  const office = as(w.on, 'office'); await office('POST', '/api/dispatch/jobs', job('Reroof', DAY, { service: 'Installation', reason: 'new job' }))
+  await applyApprovedChange(w.on, { requestId: 'CR-T1', boardEventId: null, date: DAY, days: 1, time: 540, minutes: 60, assignee: 'Crew A', service: 'Installation' })
+  const was = (await office('GET', `/api/dispatch/board?from=${DAY}&to=${DAY}`)).body.jobs[0]; const path = `/api/dispatch/jobs/${was.id}`
+  during = async () => { during = null; await as(w.on, 'owner')('PUT', path, { urgent: true, reason: 'fix' }) }
+  expect((await office('PUT', path, { status: 'Canceled', notes: 'Customer sold the house', reason: 'not needed', baseVersion: was.version })).status).toBe(200)
+  expect(rows(w.on, 'SELECT notes,urgent,status FROM dispatch_schedule')).toEqual([{ notes: 'Customer sold the house', urgent: 1, status: 'Canceled' }])
+})
+
+it('review 4+5: approving a date for a waiting request never erases a note saved at that moment', async () => {
+  const w = syncWorld(); const office = as(w.on, 'office'); const made = (await office('POST', '/api/dispatch/jobs', job('Reroof', DAY, { service: 'Installation', timing: null }))).body.job
+  expect((await office('PUT', `/api/dispatch/jobs/${made.id}`, { timing: { date: DAY, time: 540, minutes: 60 }, reason: 'ready', baseVersion: made.version })).status).toBe(202)
+  between(w.on, async () => { expect((await as(w.on, 'owner')('PUT', `/api/dispatch/jobs/${made.id}`, { notes: 'gate code 9' })).status).toBe(200) })
+  const approve = () => applyApprovedChange(w.on, { requestId: 'CR-T1', boardEventId: null, date: DAY, days: 1, time: 540, minutes: 60, assignee: 'Crew A', service: 'Installation' })
+  expect((await approve()).ok).toBe(false); expect(rows(w.on, 'SELECT notes FROM dispatch_jobs')).toEqual([{ notes: 'gate code 9' }])
+})

@@ -40,7 +40,7 @@ export function between(on: TestEnv, other: () => Promise<unknown>) {
 export const rows = (on: TestEnv, sql: string, ...values: Array<string | number>) => on.CALENDAR_DB.raw.prepare(sql).all(...values)
 export const count = (on: TestEnv, sql: string, ...values: Array<string | number>) => Number(Object.values(on.CALENDAR_DB.raw.prepare(sql).get(...values) as object)[0])
 
-export const outbox: OutboxFn = (e, workspaceId, eventId, type, payload, now) => e.CALENDAR_DB.prepare("INSERT INTO calendar_webhook_outbox (id,workspace_id,event_id,event_type,payload_json,status,attempts,next_attempt_at,created_at,updated_at) VALUES (?,?,?,?,?,'pending',0,?,?,?)").bind(crypto.randomUUID(), workspaceId, eventId, type, JSON.stringify(payload), now, now, now)
+export const outbox: OutboxFn = (e, workspaceId, eventId, type, payload, now, when = { sql: '1=1', values: [] }) => e.CALENDAR_DB.prepare(`INSERT INTO calendar_webhook_outbox (id,workspace_id,event_id,event_type,payload_json,status,attempts,next_attempt_at,created_at,updated_at) SELECT ?,?,?,?,?,'pending',0,?,?,? WHERE ${when.sql}`).bind(crypto.randomUUID(), workspaceId, eventId, type, JSON.stringify(payload), now, now, now, ...when.values)
 export type Appt = { id: string; start: string; end?: string; allDay?: string; eventType?: string; jobId?: string | null; title?: string; calendar?: string }
 /** Approval on, AccuLynx answering from `set`, and a Work Orders stand-in that puts everything on its waiting list. */
 export function syncWorld(extra: Record<string, unknown> = {}, calendars = ['Crew A']) {

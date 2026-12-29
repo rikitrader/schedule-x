@@ -30,7 +30,7 @@ const MAX_DESCRIPTION = 4000
 /** jobId: the AccuLynx job the appointment belongs to (leads have one too). Work Orders needs it to find the job. */
 export type Appointment = { id: string; jobId?: string | null; title?: string | null; start: string; end: string; allDay?: unknown; location?: string | null; notes?: string | null; eventType?: string | null; calendar: string }
 export type SyncedEvent = { title: string; start: string; end: string; isAllDay: boolean; calendarId: 'team'; description: string; location: string; departmentKey: string }
-export type OutboxFn = (env: Env, workspaceId: string, eventId: string, eventType: string, payload: unknown, now: string) => D1PreparedStatement
+export type OutboxFn = (env: Env, workspaceId: string, eventId: string, eventType: string, payload: unknown, now: string, when?: { sql: string; values: unknown[] }) => D1PreparedStatement
 type Window = { from: Temporal.PlainDate; to: Temporal.PlainDate }
 /** A mapping row joined to its event as the board has it now (event fields are null when the event is gone). */
 type MappingRow = { appointment_id: string; event_id: string; start_date: string; fingerprint: string; revision: number | null; synced_at?: string; updated_at?: string | null; title?: string | null; start_at?: string | null; end_at?: string | null; location?: string | null; department_key?: string | null; description?: string | null; own_service?: string | null; own_acculynx_job_id?: string | null; own_status?: string | null }
@@ -218,9 +218,14 @@ async function syncOnce(env: Env, outbox: OutboxFn, nowDate: Date) {
     if (!deletesBlocked) for (const d of plan.deletes) {
       cuts.push(statements.length)
       if (d.revision !== null) {
-        statements.push(env.CALENDAR_DB.prepare('DELETE FROM calendar_events WHERE workspace_id=? AND id=?').bind(workspaceId, d.event_id))
-        statements.push(outbox(env, workspaceId, d.event_id, 'calendar.event.deleted', { event: { id: d.event_id, workspaceId, revision: d.revision + 1, updatedAt: now } }, now))
-        statements.push(audit('sync.deleted', d.department_key ?? 'general', d.event_id, { title: d.title ?? '', changes: ['Removed in AccuLynx'], before: boardCopy(d) }))
+        // Saved by a person since it was read: nothing goes, and the next run sees it as edited here.
+        const same = { sql: 'EXISTS (SELECT 1 FROM calendar_events WHERE workspace_id=? AND id=? AND revision=? AND updated_at IS ?)', values: [workspaceId, d.event_id, d.revision, d.updated_at ?? null] }
+        statements.push(outbox(env, workspaceId, d.event_id, 'calendar.event.deleted', { event: { id: d.event_id, workspaceId, revision: d.revision + 1, updatedAt: now } }, now, same))
+        statements.push(audit('sync.deleted', d.department_key ?? 'general', d.event_id, { title: d.title ?? '', changes: ['Removed in AccuLynx'], before: boardCopy(d) }, same))
+        statements.push(env.CALENDAR_DB.prepare(`DELETE FROM acculynx_appointments WHERE appointment_id=? AND ${same.sql}`).bind(d.appointment_id, ...same.values))
+        statements.push(...clearWaiting(env, d.event_id, 'job_canceled', now, null, same)) // gone from AccuLynx: nothing waiting may bring it back
+        statements.push(env.CALENDAR_DB.prepare(`DELETE FROM calendar_events WHERE workspace_id=? AND id=? AND ${same.sql}`).bind(workspaceId, d.event_id, ...same.values)) // last: the lines above ask whether it is still there
+        continue
       }
       statements.push(env.CALENDAR_DB.prepare('DELETE FROM acculynx_appointments WHERE appointment_id=?').bind(d.appointment_id))
       statements.push(...clearWaiting(env, d.event_id, 'job_canceled', now)) // gone from AccuLynx: nothing waiting may bring it back
@@ -262,7 +267,7 @@ function unmappedCalendars(appointments: Map<string, Appointment>, departments: 
 export async function catchUp(env: Env, outbox: OutboxFn, now = new Date()) {
   if (!syncEnabled(env)) return { skipped: true }
   const last = JSON.parse((await readState(env, 'last_result')) ?? '{}') as LastResult
-  if (last.waitingTurn) return runAccuLynxSync(env, outbox, now)
+  if (last.waitingTurn && last.ok !== false) return runAccuLynxSync(env, outbox, now)
   // The whole run failed, or only entries that failed are left: ask again after 5, 10, 20 ... minutes, at most 4 hours, so one that always fails does not run all day.
   const tries = Number(await readState(env, 'catch_up_tries')) || 0
   if (!last.requestFailures && last.ok !== false) { if (tries) await writeState(env, 'catch_up_tries', '0', now.toISOString()).run(); return { skipped: true } }

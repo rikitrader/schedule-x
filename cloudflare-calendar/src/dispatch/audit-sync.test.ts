@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { catchUp, missedByLastSync } from '../acculynx-sync'
 import { __resetHubCache } from '../hub'
-import { as, at, call, outbox, rows, syncWorld } from '../test/dispatch-world'
+import { as, at, between, call, outbox, rows, syncWorld } from '../test/dispatch-world'
 import { applyApprovedChange } from './approved'
 import { systemsHtml } from './systems'
 
@@ -69,4 +69,19 @@ it('C11 an entry whose time broke in AccuLynx: the older move is off, and is ask
   const w = await move(); w.set({ ...at('a1', '2027-01-14'), end: undefined }); await w.sync('2026-12-29T02:00:00Z')
   expect(await w.approve('CR-T2', '2027-01-14')).toEqual({ ok: false, error: 'stale_proposal' }); expect(w.days()).toEqual(['2027-01-12'])
   w.set(at('a1', '2027-01-14')); await w.sync('2026-12-29T14:00:00Z'); expect(await w.approve('CR-T3', '2027-01-14')).toEqual({ ok: true }); expect(w.days()).toEqual(['2027-01-14'])
+})
+
+it('review 2: a failing AccuLynx is asked at longer and longer gaps, also while entries wait their turn', async () => {
+  vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-12-28T14:00:00Z') })
+  const w = syncWorld(); w.set(...Array.from({ length: 8 }, (_, i) => at(`a${i}`, `2027-01-${11 + i}`))); await w.sync('2026-12-28T14:00:00Z'); w.down(true); let runs = 0
+  for (let m = 3; m < 600; m += 5) { vi.setSystemTime(new Date(Date.parse('2026-12-28T14:00:00Z') + m * 60000)); const r = await catchUp(w.on, outbox) as { skipped?: boolean }; if (!r.skipped) runs += 1 }
+  expect(runs).toBeGreaterThan(2); expect(runs).toBeLessThan(12)
+})
+it('review 6: a job somebody saves while the sync removes it stays', async () => {
+  vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-12-28T14:00:00Z') })
+  const visit = at('v', '2027-01-12', { eventType: 'Appointment', title: 'Visit' }); const keep = at('k', '2027-01-13', { eventType: 'Appointment', title: 'Keep' }); const w = syncWorld(); w.set(visit, keep); await w.sync('2026-12-28T14:00:00Z')
+  const id = String((rows(w.on, "SELECT id FROM calendar_events WHERE title='Visit'")[0] as { id: string }).id); const titles = () => rows(w.on, 'SELECT title FROM calendar_events ORDER BY title').map((r) => r.title)
+  vi.setSystemTime(new Date('2026-12-28T20:00:00Z')); w.set(keep); between(w.on, async () => { expect((await as(w.on, 'office')('PUT', `/api/dispatch/jobs/${id}`, { title: 'Visit still on' })).status).toBe(200) })
+  await w.sync('2026-12-28T20:00:00Z'); expect(titles()).toEqual(['Keep', 'Visit still on']); expect(rows(w.on, "SELECT id FROM calendar_webhook_outbox WHERE event_type='calendar.event.deleted'")).toEqual([])
+  w.set(visit); await w.sync('2026-12-29T02:00:00Z'); await w.sync('2026-12-29T14:00:00Z'); expect(titles()).toEqual(['Visit still on'])
 })

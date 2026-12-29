@@ -73,16 +73,20 @@ export async function sameCustomer(env: Env, departments: string[], name: string
   const twin = booked.results.find(same); const row = twin && await findScheduled(env, twin.id); return row ? jobFromRow(row, timezone(env)) : null
 }
 
+/** "PEÑA", "peña" and "pena" are the same word to somebody searching. SQLite only lowercases A-Z. */
+const ACCENTS: Array<[string, string]> = [['áÁàÀâÂäÄãÃ', 'a'], ['éÉèÈêÊëË', 'e'], ['íÍìÌîÎïÏ', 'i'], ['óÓòÒôÔöÖõÕ', 'o'], ['úÚùÙûÛüÜ', 'u'], ['ñÑ', 'n'], ['çÇ', 'c']]
+const plain = (text: string) => ACCENTS.reduce((out, [from, to]) => out.replace(new RegExp(`[${from}]`, 'gu'), to), text.normalize('NFC')).replace(/[A-Z]/gu, (c) => c.toLowerCase())
+const PLAIN_SQL = ACCENTS.flatMap(([from, to]) => [...from].map((c) => [c, to])).reduce((sql, [c, to]) => `replace(${sql},'${c}','${to}')`, "lower(title||' '||location)")
 /** Jobs and requests on any date whose name or address has all these words, canceled ones too, the nearest dates first. `shown` is
  *  the job as the caller may see it: hidden amounts cannot be found by searching for them. */
 export async function searchJobs(env: Env, departments: string[], words: string[], shown: (job: Job) => Job, max: number) {
   if (!departments.length) return []
-  const match = words.map(() => "instr(lower(title||' '||location),?)>0").join(' AND '); const values = [employeeWorkspace(env), ...departments, ...words.map((word) => word.replace(/[A-Z]/gu, (c) => c.toLowerCase()))]
+  const match = words.map(() => `instr(${PLAIN_SQL},?)>0`).join(' AND '); const values = [employeeWorkspace(env), ...departments, ...words.map(plain)]
   const [requests, booked] = await Promise.all([
     env.CALENDAR_DB.prepare(`SELECT * FROM dispatch_jobs WHERE workspace_id=? AND department_key IN (${marks(departments)}) AND ${match} AND is_request=1 ORDER BY created_at DESC LIMIT 200`).bind(...values).all<RequestRow>(),
     env.CALENDAR_DB.prepare(`SELECT * FROM dispatch_schedule WHERE workspace_id=? AND department_key IN (${marks(departments)}) AND ${match} ORDER BY abs(start_ts-?) LIMIT 200`).bind(...values, Date.now() / 1000).all<ScheduleRow>(),
   ])
-  const jobs = [...requests.results.map(jobFromRequest), ...booked.results.map((row) => jobFromRow(row, timezone(env)))].map(shown).filter((job) => { const text = `${job.title} ${job.location}`.toLowerCase(); return words.every((word) => text.includes(word.toLowerCase())) })
+  const jobs = [...requests.results.map(jobFromRequest), ...booked.results.map((row) => jobFromRow(row, timezone(env)))].map(shown).filter((job) => { const text = plain(`${job.title} ${job.location}`); return words.every((word) => text.includes(plain(word))) })
   return jobs.slice(0, max)
 }
 

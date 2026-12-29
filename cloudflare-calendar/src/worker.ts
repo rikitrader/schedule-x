@@ -41,7 +41,17 @@ function validateEvent(value: unknown, lang: Locale = 'es'): EventInput {
   if (description.length > 4000 || location.length > 300) throw invalid('tooLong')
   const dateOnly = /^\d{4}-\d{2}-\d{2}$/u; const zoned = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})?\[[A-Za-z_]+(?:\/[A-Za-z0-9_+\-]+)+\]$/u; const instant = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})$/u
   if (isAllDay ? !(dateOnly.test(start) && dateOnly.test(end)) : !((zoned.test(start) || instant.test(start)) && (zoned.test(end) || instant.test(end)))) throw invalid('invalidDate')
+  if (![start, end].every(realTime)) throw invalid('invalidDate') // "2027-02-31" would break every page that shows that week
+  const at = (value: string) => (/(?:Z|[+-]\d{2}:\d{2})(?:\[|$)/u.test(value) ? Date.parse(value.replace(/\[.*$/u, '')) : NaN)
+  if (!isAllDay && at(start) >= at(end)) throw invalid('invalidRange')
   return { title, start, end, isAllDay, calendarId, description, location }
+}
+/** A day, an hour and a time zone that exist. */
+function realTime(value: string) {
+  const [year, month, day] = value.slice(0, 10).split('-').map(Number); const date = new Date(Date.UTC(year, month - 1, day)); if (date.getUTCMonth() !== month - 1 || date.getUTCDate() !== day) return false
+  const [hour = 0, minute = 0, second = 0] = value.slice(11, 19).split(/[:.Z+[-]/u).map(Number); if (hour > 23 || minute > 59 || second > 59) return false
+  const zone = /\[(.+)\]$/u.exec(value)?.[1]; if (zone) try { new Intl.DateTimeFormat('en-US', { timeZone: zone }) } catch { return false }
+  return true
 }
 
 function eventFromRow(row: EventRow, withDepartment = false) { return { id: row.id, workspaceId: row.workspace_id, ...(withDepartment ? { departmentKey: row.department_key } : {}), title: row.title, start: row.start_at, end: row.end_at, isAllDay: row.is_all_day === 1, calendarId: row.calendar_id, description: row.description, location: row.location, source: row.source, revision: row.revision, createdAt: row.created_at, updatedAt: row.updated_at } }

@@ -74,8 +74,8 @@ it('C7 the next opening reads only the two weeks it looks at', async () => {
 })
 
 it('C9 amounts in other words are hidden from Limited staff; addresses, phones, times and dates are not', () => {
-  for (const text of ['deposit 2500', 'Deposit: 2,500.00', '2500 deposit', 'balance due 900', 'Invoice 4410 sent', 'USD 3500', '3,500 USD', '3500 dollars', 'paid 1200 cash', 'fee 75', 'saldo 900', 'depósito de 500', '500 de depósito', '1500 dólares', 'anticipo 300', 'price is 12k']) expect(redactMoney(text), text).not.toMatch(/\d/u)
-  for (const text of ['12 Oak St, Glendale, CA 91206', 'Call (818) 555-0100', '9:30 AM', 'Mar 2 to Mar 5', '30 squares, 6:12 pitch', 'Job 1584', '2 crews']) expect(redactMoney(text)).toBe(text)
+  for (const text of ['deposit 2500', 'Deposit: 2,500.00', '2500 deposit', 'balance due 900', 'Invoice 4410 sent', 'USD 3500', '3,500 USD', '3500 dollars', 'paid 1200 cash', 'fee 75', 'saldo 900', 'depósito de 500', '500 de depósito', '1500 dólares', 'anticipo 300', 'price is 12k', '4500 cash', 'check for 3200', 'deposit 500 of 1,000', 'cheque de 900', '800 en efectivo']) expect(redactMoney(text), text).not.toMatch(/\d/u)
+  for (const text of ['12 Oak St, Glendale, CA 91206', 'Call (818) 555-0100', '9:30 AM', 'Mar 2 to Mar 5', '30 squares, 6:12 pitch', 'Job 1584', '2 crews', 'Balance due, call 818-555-0100', 'Job 1584 deposit', 'total 30 squares', 'check 2 vents', 'Payment 5/12', 'paid, 9:30 AM']) expect(redactMoney(text)).toBe(text)
 })
 
 it('C9 billing is released only by a manager of the department the job is in, not by moving the job first', async () => {
@@ -99,4 +99,14 @@ it('C9 a job in another department stays anonymous in a chat request and hides a
   const chat = (ref: string, location: string) => addChatRequest(on, { ref, title: `Customer ${ref}`, location, service: 'Repair', urgent: false, notes: 'leak', chatUrl: '' })
   await chat('one-1', '88 Pine St, Burbank'); await chat('two-2', '99 Pine St, Burbank')
   const notes = rows(on, "SELECT notes FROM dispatch_jobs WHERE id LIKE 'chat-%' ORDER BY id").map((r) => String(r.notes)); expect(notes[0]).toContain('May be the same'); expect(notes[0]).not.toContain('Private'); expect(notes[1]).toContain('Visible Vera')
+})
+
+it('review 7: a search finds a name with or without its accents', async () => {
+  const on = makeEnv(); const office = as(on, 'office'); await office('POST', '/api/dispatch/jobs', job('PEÑA, María', DAY))
+  for (const q of ['peña', 'PEÑA', 'pena', 'maría', 'MARÍA', 'maria']) expect((await office('GET', `/api/dispatch/search?q=${encodeURIComponent(q)}`)).body.jobs, q).toHaveLength(1)
+})
+it('review 12: a day, an hour or a time zone that does not exist, or an end before the start, never gets in', async () => {
+  const on = makeEnv(); const put = (start: string, end: string, isAllDay = false) => crm(on, 'PUT', 'e1', { title: 'A', start, end, isAllDay, calendarId: 'team', revision: 1 }).then((r) => r.status)
+  expect(await put('2027-02-31', '2027-03-03', true)).toBe(400); expect(await put('2027-02-28T25:00:00Z', '2027-03-01T10:00:00Z')).toBe(400); expect(await put('2027-03-01T09:00:00+00:00', '2027-03-01T09:30:00+05:00')).toBe(400)
+  expect(await put('2027-03-01T09:00-08:00[America/Nowhere]', '2027-03-01T10:00-08:00[America/Nowhere]')).toBe(400); expect(await put('2027-03-01T09:00-08:00[America/Los_Angeles]', '2027-03-01T10:00-08:00[America/Los_Angeles]')).toBeLessThan(300); expect(await put('2028-02-29', '2028-03-01', true)).toBeLessThan(300)
 })

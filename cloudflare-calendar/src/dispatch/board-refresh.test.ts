@@ -2,12 +2,12 @@ import { afterEach, expect, it, vi } from 'vitest'
 
 afterEach(() => { vi.unstubAllGlobals(); vi.resetModules() })
 
-it.each([true, false])('clears stale dispatch data and retries a failed refresh (phone %s)', async phone => {
+it.each([true, false])('a failed refresh keeps the schedule and says how old it is; signed out clears it (phone %s)', async phone => {
   let retry: (() => void) | undefined
   let refresh: (() => void) | undefined
   const element = () => ({
     hidden: false, value: '', innerHTML: '', textContent: '', addEventListener: vi.fn(),
-    replaceChildren() { this.innerHTML = '' }, classList: { toggle: vi.fn() },
+    replaceChildren() { this.innerHTML = '' }, insertAdjacentElement: vi.fn(), classList: { toggle: vi.fn() },
     firstElementChild: { insertAdjacentElement: (_where: string, button: { onclick: () => void }) => { retry = button.onclick } },
   })
   const elements = new Map<string, ReturnType<typeof element>>()
@@ -28,10 +28,17 @@ it.each([true, false])('clears stale dispatch data and retries a failed refresh 
     .mockResolvedValueOnce(Response.json(board))
     .mockResolvedValueOnce(phone ? Response.json({ jobs: [] }) : Response.json({ error: 'Unavailable' }, { status: 503 }))
     .mockResolvedValueOnce(Response.json(board))
+    .mockResolvedValueOnce(Response.json({ error: 'Sign in again' }, { status: 401 }))
+    .mockResolvedValueOnce(Response.json(board))
   vi.stubGlobal('fetch', fetch)
   await import('./main')
   await vi.waitFor(() => expect(get('stats').textContent).toContain('in view'))
   expect(get('side').innerHTML).toContain('Scheduling assistant')
+  refresh!()
+  await vi.waitFor(() => expect(get('notice').textContent).toMatch(/^Not updated since \d/u))
+  expect(get('side').innerHTML).toContain('Scheduling assistant'); expect(get('board').innerHTML).not.toContain('could not be loaded'); expect(get('stats').textContent).toContain('in view')
+  refresh!()
+  await vi.waitFor(() => expect(get('notice').hidden).toBe(true))
   refresh!()
   await vi.waitFor(() => expect(get('board').innerHTML).toContain('could not be loaded'))
   expect(get('side').innerHTML).toBe('')

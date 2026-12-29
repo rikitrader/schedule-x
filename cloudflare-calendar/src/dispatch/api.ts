@@ -206,6 +206,20 @@ async function save(request: Request, env: Env, ctx: ExecutionContext, principal
   }
   if (!id) await deps.ensureWorkspace(env, workspaceId, brandName(env), 'crm')
 
+  /** The job as somebody saved it meanwhile, with only what this person changed on top: the screen sends every field, also the ones left alone. */
+  let base = before
+  const onTop = (latest: store.ScheduleRow): store.Saved => {
+    const now_ = store.jobFromRow(latest, timezone(env)); base = now_
+    const mine = <K extends 'title' | 'location' | 'notes' | 'service' | 'urgent' | 'departmentKey' | 'acculynxJobId' | 'assignee'>(key: K) => input[key] !== undefined && input[key] !== before![key]
+    const ticks = Object.fromEntries(Object.entries(input.closeout ?? {}).filter(([key, value]) => value !== Boolean((before!.closeout as Record<string, unknown>)[key])))
+    const kept = mine('notes') ? input.notes! : now_.notes
+    return {
+      ...job, title: mine('title') ? input.title! : now_.title, location: mine('location') ? input.location! : now_.location, notes: kept, description: now_.fromAccuLynx ? latest.description : kept,
+      service: mine('service') ? input.service! : latest.service as Service | null, urgent: mine('urgent') ? input.urgent! : now_.urgent, departmentKey: mine('departmentKey') ? input.departmentKey! : now_.departmentKey,
+      acculynxJobId: mine('acculynxJobId') ? input.acculynxJobId! : now_.acculynxJobId ?? null, assignee: mine('assignee') ? job.assignee : latest.own_assignee, materialCheck: now_.materialCheck ?? null,
+      closeout: applyCloseout(now_.closeout, ticks, principal, [now_.departmentKey], now).next, minutes: timing?.minutes || (input.minutes && input.minutes !== before!.minutes ? input.minutes : now_.minutes),
+    }
+  }
   let ok: boolean; const gates: string[] = []; let logged = false // a cancel Work Orders already wrote down and acted on
   const wasProduction = approvalOn(env) && before !== null && await productionOf(env, before, row?.description ?? '')
   const isNowProduction = approvalOn(env) && await productionOf(env, { departmentKey: job.departmentKey, service: afterService(job), serviceGuessed: job.service === null, acculynxJobId: job.acculynxJobId, assignee: job.assignee ?? before?.assignee ?? '' }, job.description)
@@ -217,7 +231,7 @@ async function save(request: Request, env: Env, ctx: ExecutionContext, principal
     // Taking a production job off the schedule frees its crew: a cancel, logged in Work Orders, then applied.
     if (gated && row && before!.status !== 'Canceled') { const held = await hold(env, principal, { kind: 'cancel', before, job, schedule: scheduleOf(before!), source: input.source, reason: input.reason, eventId: row.id, gates }, now); if (held) return held; logged = true }
     ok = await store.saveRequest(env, job, now, row ?? undefined, waiting)
-    if (!ok && logged) ok = await onLatest(env, jobId, (latest) => store.saveRequest(env, job, now, latest))
+    if (!ok && logged) ok = await onLatest(env, jobId, (latest) => store.saveRequest(env, onTop(latest), now, latest))
     if (ok && row) await clearForCanceled(env, jobId, now) // off the schedule: nothing still waiting may put it back
   } else {
     const picked = !timing ? null : timing.time === null ? store.allDaySlot(env, timing.date, timing.days) : store.slotFor(env, timing.date, timing.time, timing.minutes)
@@ -249,13 +263,13 @@ async function save(request: Request, env: Env, ctx: ExecutionContext, principal
       }
     }
     ok = row ? await store.updateEvent(env, row, job, slot, free, now) : await store.createEvent(env, job, slot!, free, now)
-    if (!ok && logged) ok = await onLatest(env, jobId, (latest) => store.updateEvent(env, latest, job, slot, free, now))
+    if (!ok && logged) ok = await onLatest(env, jobId, (latest) => store.updateEvent(env, latest, onTop(latest), slot, free, now))
     if (!ok && needsRoom && held && assignee) { const clash = await store.clashMessage(env, jobId, assignee, held, (key) => roleAtLeast(principal.roles.get(key), 'operator')); if (clash) return error(clash, 409) }
   }
   if (!ok) return changed()
   if (row && status === 'Canceled' && before!.status !== 'Canceled') await clearForCanceled(env, jobId, now)
   const after = await readJob(env, jobId)
-  const changes = [...(before ? [...describe(before, after), ...closeout.notes] : [after.request ? 'New request' : `Booked for ${whenText(after)}`, ...(after.assignee ? [`Assigned to ${after.assignee}`] : []), ...(after.urgent ? ['Urgent'] : [])]), ...gates]
+  const changes = [...(before ? [...describe(base ?? before, after), ...closeout.notes] : [after.request ? 'New request' : `Booked for ${whenText(after)}`, ...(after.assignee ? [`Assigned to ${after.assignee}`] : []), ...(after.urgent ? ['Urgent'] : [])]), ...gates]
   if (changes.length) await audit(env, principal, before ? 'job.updated' : 'job.created', departmentKey, jobId, { title: after.title, changes })
   ctx.waitUntil(deps.drainWebhookOutbox(env)); return json({ job: after }, id ? 200 : 201)
 }
@@ -302,17 +316,21 @@ async function board(url: URL, env: Env, principal: Principal) {
   }
   const shown = forViewer(principal)
   // Proposals waiting in Work Orders: a badge on the live job, and a dashed "proposed" card where it would go.
-  const pending = approvalOn(env) ? (await openProposals(env, (key) => principal.roles.has(key))).map((view) => (principal.roles.get(view.departmentKey) === 'viewer' ? { ...view, title: redactMoney(view.title), reason: redactMoney(view.reason) } : view)) : []
-  const withPending = (job: Job): Job => { const mine = pending.filter((view) => view.eventId === job.id); return mine.length ? { ...job, pending: mine } : job }
+  const { pending, withPending } = await proposalsFor(env, principal)
   const missing = approvalOn(env) ? (await missedByLastSync(env)).filter((entry) => !entry.departmentKey || principal.roles.has(entry.departmentKey)).map((entry) => (principal.roles.get(entry.departmentKey) === 'viewer' ? { ...entry, title: redactMoney(entry.title) } : entry)) : []
   return json({ jobs: rows.map((row) => withPending(shown(store.jobFromRow(row, tz)))), requests: requests.map((job) => withPending(shown(job))), crews, ...(approvalOn(env) ? { pending, missing } : {}) })
+}
+
+async function proposalsFor(env: Env, principal: Principal) {
+  const pending = approvalOn(env) ? (await openProposals(env, (key) => principal.roles.has(key))).map((view) => (principal.roles.get(view.departmentKey) === 'viewer' ? { ...view, title: redactMoney(view.title), reason: redactMoney(view.reason) } : view)) : []
+  return { pending, withPending: (job: Job): Job => { const mine = pending.filter((view) => view.eventId === job.id); return mine.length ? { ...job, pending: mine } : job } }
 }
 
 /** Any date, canceled jobs and requests too: the board itself only has the days on screen. */
 const FOUND_MAX = 40
 async function search(url: URL, env: Env, principal: Principal) {
   const words = (url.searchParams.get('q') ?? '').slice(0, 100).split(/\s+/u).filter(Boolean).slice(0, 8); if (!words.length) throw new ClientError('Type a name, a street or a city.')
-  const jobs = await store.searchJobs(env, [...principal.roles.keys()], words, forViewer(principal), FOUND_MAX + 1); return json({ jobs: jobs.slice(0, FOUND_MAX), more: jobs.length > FOUND_MAX })
+  const jobs = await store.searchJobs(env, [...principal.roles.keys()], words, forViewer(principal), FOUND_MAX + 1); const { withPending } = await proposalsFor(env, principal); return json({ jobs: jobs.slice(0, FOUND_MAX).map(withPending), more: jobs.length > FOUND_MAX })
 }
 
 async function opening(url: URL, env: Env) {
