@@ -43,7 +43,7 @@ export type Busy = { start: number; end: number }
 export const BUFFER_MINUTES = 30
 const DAY_START = 8 * 60
 const DAY_END = 17 * 60
-const SEARCH_DAYS = 14
+export const SEARCH_DAYS = 14
 
 export const clock = (minutes: number) => `${Math.floor(minutes / 60) % 12 || 12}:${String(minutes % 60).padStart(2, '0')} ${minutes < 720 ? 'AM' : 'PM'}`
 export const addDays = (date: string, days: number) => Temporal.PlainDate.from(date).add({ days }).toString()
@@ -94,8 +94,11 @@ export const assigneeKey = (name: string) => name.trim().replace(/\s+/gu, ' ').r
 /** How an assignee is stored: trimmed, single spaces, case kept. */
 export const cleanAssignee = (name: string) => name.trim().replace(/\s+/gu, ' ')
 
-// Money stays off the board for Limited (viewer) staff: amounts after $, before %, or after a money word.
-const MONEY_WORDS = /(\b(?:prices?|costs?|totals?|contracts?|margins?|precios?|costos?|pagos?)\b[^\d\n]{0,24}?)\d+(?:,\d{3})*(?:\.\d+)?/giu
+// Money stays off the board for Limited (viewer) staff: amounts after $, before %, next to a currency, or beside a money word.
+const AMOUNT = '\\d+(?:,\\d{3})*(?:\\.\\d+)?'
+const MONEY_WORDS = new RegExp(`(\\b(?:prices?|costs?|totals?|contracts?|margins?|deposits?|balances?|invoices?|amounts?|payments?|paid|fees?|precios?|costos?|pagos?|dep[oó]sitos?|saldos?|facturas?|montos?|abonos?|anticipos?)\\b[^\\d\\n]{0,24}?)${AMOUNT}`, 'giu')
+const MONEY_AFTER = new RegExp(`${AMOUNT}(k?\\s?(?:(?:in|de)\\s)?(?:deposit|balance|down payment|USD|dollars?|bucks|d[oó]lares|dep[oó]sito|saldo|abono|anticipo)(?![\\p{L}\\p{N}]))`, 'giu')
+const MONEY_USD = new RegExp(`(\\bUSD\\s?)${AMOUNT}`, 'giu')
 export function redactMoney(text: string) {
-  return text.replace(/(?:US)?\$\s*\d+(?:,\d{3})*(?:\.\d+)?(?:\s?[kKmM]\b)?/gu, () => '$•••').replace(/\d+(?:,\d{3})*(?:\.\d+)?\s?%/gu, () => '••%').replace(MONEY_WORDS, (_, lead: string) => `${lead}•••`)
+  return text.replace(/(?:US)?\$\s*\d+(?:,\d{3})*(?:\.\d+)?(?:\s?[kKmM]\b)?/gu, () => '$•••').replace(/\d+(?:,\d{3})*(?:\.\d+)?\s?%/gu, () => '••%').replace(MONEY_AFTER, (_, tail: string) => `•••${tail}`).replace(MONEY_USD, (_, lead: string) => `${lead}•••`).replace(MONEY_WORDS, (_, lead: string) => `${lead}•••`)
 }

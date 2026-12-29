@@ -4,7 +4,7 @@ import { toZoned } from '../event-time'
 import { employeeWorkspace, timezone, type Env } from '../tenant'
 import { ClientError } from '../util'
 import { fnv } from './approval'
-import { BUFFER_MINUTES, assigneeKey, clock, guessService, nameKey, shortDate, streetKey, type Busy, type Closeout, type Job, type Service, type Status } from './rules'
+import { BUFFER_MINUTES, SEARCH_DAYS, assigneeKey, clock, guessService, nameKey, shortDate, streetKey, type Busy, type Closeout, type Job, type Service, type Status } from './rules'
 
 export type ScheduleRow = {
   id: string; department_key: string; title: string; start_at: string; end_at: string; is_all_day: number; description: string; location: string; revision: number
@@ -54,7 +54,7 @@ export async function scheduleBetween(env: Env, departments: string[], from: num
 
 export async function openRequests(env: Env, departments: string[]) {
   if (!departments.length) return []
-  const rows = await env.CALENDAR_DB.prepare(`SELECT * FROM dispatch_jobs WHERE workspace_id=? AND is_request=1 AND status<>'Canceled' AND department_key IN (${marks(departments)}) ORDER BY urgent DESC, created_at LIMIT 200`)
+  const rows = await env.CALENDAR_DB.prepare(`SELECT * FROM dispatch_jobs WHERE workspace_id=? AND is_request=1 AND status<>'Canceled' AND department_key IN (${marks(departments)}) ORDER BY urgent DESC, created_at`)
     .bind(employeeWorkspace(env), ...departments).all<RequestRow>()
   return rows.results
 }
@@ -64,15 +64,32 @@ export const findRequest = (env: Env, id: string) => env.CALENDAR_DB.prepare('SE
 
 /** Same customer, or same street address, among open requests and jobs from the last month on. */
 export async function sameCustomer(env: Env, departments: string[], name: string, street: string): Promise<Job | null> {
-  const now = Date.now() / 1000; const [scheduled, requests] = await Promise.all([scheduleBetween(env, departments, now - 30 * 86400, now + 365 * 86400), openRequests(env, departments)])
-  const jobs = [...requests.map(jobFromRequest), ...scheduled.map((row) => jobFromRow(row, timezone(env)))].filter((job) => job.status !== 'Canceled')
-  return jobs.find((job) => (name !== '' && nameKey(job.title) === name) || (street !== '' && streetKey(job.location) === street)) ?? null
+  if (!departments.length) return null
+  const same = (job: { title: string; location: string }) => (name !== '' && nameKey(job.title) === name) || (street !== '' && streetKey(job.location) === street)
+  const request = (await openRequests(env, departments)).find(same); if (request) return jobFromRequest(request)
+  // Names and addresses only, so all of them can be read: a list that stops at some number would miss the twin after it.
+  const now = Date.now() / 1000; const booked = await env.CALENDAR_DB.prepare(`SELECT id, title, location FROM dispatch_schedule WHERE workspace_id=? AND department_key IN (${marks(departments)}) AND status<>'Canceled' AND start_at>=? AND start_at<? ORDER BY start_at, id`)
+    .bind(employeeWorkspace(env), ...departments, isoDay(now - 30 * 86400), isoDay(now + 365 * 86400)).all<{ id: string; title: string; location: string }>()
+  const twin = booked.results.find(same); const row = twin && await findScheduled(env, twin.id); return row ? jobFromRow(row, timezone(env)) : null
 }
 
-/** What an assignee already has from now on, whatever department it sits in. */
+/** Jobs and requests on any date whose name or address has all these words, canceled ones too, the nearest dates first. `shown` is
+ *  the job as the caller may see it: hidden amounts cannot be found by searching for them. */
+export async function searchJobs(env: Env, departments: string[], words: string[], shown: (job: Job) => Job, max: number) {
+  if (!departments.length) return []
+  const match = words.map(() => "instr(lower(title||' '||location),?)>0").join(' AND '); const values = [employeeWorkspace(env), ...departments, ...words.map((word) => word.replace(/[A-Z]/gu, (c) => c.toLowerCase()))]
+  const [requests, booked] = await Promise.all([
+    env.CALENDAR_DB.prepare(`SELECT * FROM dispatch_jobs WHERE workspace_id=? AND department_key IN (${marks(departments)}) AND ${match} AND is_request=1 ORDER BY created_at DESC LIMIT 200`).bind(...values).all<RequestRow>(),
+    env.CALENDAR_DB.prepare(`SELECT * FROM dispatch_schedule WHERE workspace_id=? AND department_key IN (${marks(departments)}) AND ${match} ORDER BY abs(start_ts-?) LIMIT 200`).bind(...values, Date.now() / 1000).all<ScheduleRow>(),
+  ])
+  const jobs = [...requests.results.map(jobFromRequest), ...booked.results.map((row) => jobFromRow(row, timezone(env)))].map(shown).filter((job) => { const text = `${job.title} ${job.location}`.toLowerCase(); return words.every((word) => text.includes(word.toLowerCase())) })
+  return jobs.slice(0, max)
+}
+
+/** What an assignee already has in the two weeks the next opening is looked for in, whatever department it sits in. */
 export async function busyTimes(env: Env, assignee: string, now: number): Promise<Busy[]> {
-  const rows = await env.CALENDAR_DB.prepare(`SELECT start_ts AS start, end_ts AS end FROM dispatch_schedule s WHERE workspace_id=? AND ${ASSIGNEE_SQL}=? AND status<>'Canceled' AND start_at>=? AND end_ts>?`)
-    .bind(employeeWorkspace(env), assigneeKey(assignee), isoDay(now - LOOKBACK), now - BUFFER_MINUTES * 60).all<Busy>()
+  const rows = await env.CALENDAR_DB.prepare(`SELECT start_ts AS start, end_ts AS end FROM dispatch_schedule s WHERE workspace_id=? AND ${ASSIGNEE_SQL}=? AND status<>'Canceled' AND start_at>=? AND start_at<? AND start_ts<? AND end_ts>?`)
+    .bind(employeeWorkspace(env), assigneeKey(assignee), isoDay(now - LOOKBACK), isoDay(now + (SEARCH_DAYS + 3) * 86400), now + (SEARCH_DAYS + 1) * 86400, now - BUFFER_MINUTES * 60).all<Busy>()
   return rows.results
 }
 

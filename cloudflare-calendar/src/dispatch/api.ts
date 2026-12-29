@@ -78,11 +78,11 @@ function parseInput(env: Env, value: unknown): Input {
   }
 }
 
-function applyCloseout(current: Closeout, change: Record<string, unknown> | undefined, principal: Principal, departmentKey: string, now: string) {
+function applyCloseout(current: Closeout, change: Record<string, unknown> | undefined, principal: Principal, departments: string[], now: string) {
   const next = { ...current }; const notes: string[] = []
   for (const step of CLOSEOUT) {
     const value = change?.[step.key]; if (typeof value !== 'boolean' || value === Boolean(current[step.key])) continue
-    if (step.lead && !roleAtLeast(principal.roles.get(departmentKey), 'manager')) throw new ClientError(`Only a department manager can change "${step.label}".`, 403)
+    if (step.lead && !departments.every((key) => roleAtLeast(principal.roles.get(key), 'manager'))) throw new ClientError(`Only a department manager can change "${step.label}".`, 403)
     if (value) next[step.key] = { by: principal.name, at: now }; else delete next[step.key]
     notes.push(`${value ? 'Done' : 'Undone'}: ${step.label}`)
   }
@@ -192,9 +192,9 @@ async function save(request: Request, env: Env, ctx: ExecutionContext, principal
   if (toRequest && before?.fromAccuLynx) return error('This job comes from AccuLynx, so it needs a date. Set it to Canceled to free the slot.', 409)
   if (!id && toRequest && (body as Record<string, unknown>).allowDuplicate !== true) {
     const twin = await store.sameCustomer(env, [...principal.roles.keys()], nameKey(input.title!), streetKey(input.location ?? ''))
-    if (twin) return json({ error: `Looks like ${twin.title} is already here (${twin.request ? 'waiting for a date' : whenText(twin)}).`, duplicate: twin.id }, 409)
+    if (twin) return json({ error: `Looks like ${forViewer(principal)(twin).title} is already here (${twin.request ? 'waiting for a date' : whenText(twin)}).`, duplicate: twin.id }, 409)
   }
-  const closeout = applyCloseout(before?.closeout ?? {}, input.closeout, principal, departmentKey, now)
+  const closeout = applyCloseout(before?.closeout ?? {}, input.closeout, principal, [departmentKey, from ?? departmentKey], now) // where it is and where it goes: moving a job is no way around its manager
   const notes = input.notes ?? before?.notes ?? ''; const assignee = input.assignee ?? before?.assignee ?? ''; const asked = input.status ?? before?.status ?? 'Scheduled'
   const status = toRequest && asked !== 'Canceled' ? 'Scheduled' : asked // a job without a date cannot be confirmed or under way
   const job: store.Saved = {
@@ -243,14 +243,14 @@ async function save(request: Request, env: Env, ctx: ExecutionContext, principal
         || (job.acculynxJobId ?? null) !== (before!.acculynxJobId ?? null) || wasProduction !== isNowProduction)
       if (kind === 'cancel' || kind === 'book' || moves) {
         // A crew clash is answered now; Work Orders only sees changes that could be applied.
-        if (kind !== 'cancel' && needsRoom && held && assignee) { const clash = await store.clashMessage(env, jobId, assignee, held, (key) => principal.roles.has(key)); if (clash) return error(clash, 409) }
+        if (kind !== 'cancel' && needsRoom && held && assignee) { const clash = await store.clashMessage(env, jobId, assignee, held, (key) => roleAtLeast(principal.roles.get(key), 'operator')); if (clash) return error(clash, 409) }
         const schedule = timing && kind !== 'cancel' ? { date: timing.date, days: timing.days, time: timing.time, minutes: timing.minutes } : scheduleOf(before!)
         const answer = await hold(env, principal, { kind: kind!, before, job, schedule, source: input.source, reason: input.reason, eventId: row?.id ?? null, gates, offDay: offDay ? input.offDay ?? null : null }, now); if (answer) return answer; logged = kind === 'cancel'
       }
     }
     ok = row ? await store.updateEvent(env, row, job, slot, free, now) : await store.createEvent(env, job, slot!, free, now)
     if (!ok && logged) ok = await onLatest(env, jobId, (latest) => store.updateEvent(env, latest, job, slot, free, now))
-    if (!ok && needsRoom && held && assignee) { const clash = await store.clashMessage(env, jobId, assignee, held, (key) => principal.roles.has(key)); if (clash) return error(clash, 409) }
+    if (!ok && needsRoom && held && assignee) { const clash = await store.clashMessage(env, jobId, assignee, held, (key) => roleAtLeast(principal.roles.get(key), 'operator')); if (clash) return error(clash, 409) }
   }
   if (!ok) return changed()
   if (row && status === 'Canceled' && before!.status !== 'Canceled') await clearForCanceled(env, jobId, now)
@@ -308,6 +308,13 @@ async function board(url: URL, env: Env, principal: Principal) {
   return json({ jobs: rows.map((row) => withPending(shown(store.jobFromRow(row, tz)))), requests: requests.map((job) => withPending(shown(job))), crews, ...(approvalOn(env) ? { pending, missing } : {}) })
 }
 
+/** Any date, canceled jobs and requests too: the board itself only has the days on screen. */
+const FOUND_MAX = 40
+async function search(url: URL, env: Env, principal: Principal) {
+  const words = (url.searchParams.get('q') ?? '').slice(0, 100).split(/\s+/u).filter(Boolean).slice(0, 8); if (!words.length) throw new ClientError('Type a name, a street or a city.')
+  const jobs = await store.searchJobs(env, [...principal.roles.keys()], words, forViewer(principal), FOUND_MAX + 1); return json({ jobs: jobs.slice(0, FOUND_MAX), more: jobs.length > FOUND_MAX })
+}
+
 async function opening(url: URL, env: Env) {
   const assignee = (url.searchParams.get('assignee') ?? '').trim(); if (!assignee || assignee.length > 120) throw new ClientError('Pick who is going first.')
   const now = Math.floor(Date.now() / 1000); const found: Opening | null = nextOpening(await store.busyTimes(env, assignee, now), wholeMinutes(Number(url.searchParams.get('minutes'))), now, timezone(env))
@@ -345,6 +352,7 @@ export async function handleDispatchApi(request: Request, env: Env, ctx: Executi
   if (path === '/jobs' && method === 'POST') return save(request, env, ctx, principal, deps, null)
   if (principal.kind !== 'user') return error('Agents can only add requests.', 403)
   if (path === '/board' && method === 'GET') return board(url, env, principal)
+  if (path === '/search' && method === 'GET') return search(url, env, principal)
   if (path === '/opening' && method === 'GET') return opening(url, env)
   if (path === '/activity' && method === 'GET') return activity(env, principal)
   if (path === '/systems' && method === 'GET') return systems(env)

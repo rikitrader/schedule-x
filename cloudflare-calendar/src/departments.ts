@@ -7,6 +7,7 @@ import { hubHome } from './hub'
 import { wcprHead, wcprLogo } from './brand'
 import { changedMeanwhile, copyGone, copyWritten, outdated } from './same-copy'
 import { brandName, employeeMode, employeeWorkspace, locale, wcprKit, type Env } from './tenant'
+import { EVENT_ORDER, eventPage, pageOf } from './event-pages'
 import { ClientError, error, escapeHtml, json, requireSameOrigin } from './util'
 
 // Department calendars "like email inboxes": every event belongs to one department, and users only see
@@ -46,10 +47,11 @@ async function listDepartmentEvents(request: Request, env: Env, principal: Princ
   if (departments.length === 0) return json({ workspaceId, events: [] })
   let statement = `SELECT * FROM calendar_events WHERE workspace_id = ? AND department_key IN (${departments.map(() => '?').join(',')})`; const values = [workspaceId, ...departments]
   if (from && to) { statement += ' AND end_at >= ? AND start_at <= ?'; values.push(from, to) }
-  const rows = await env.CALENDAR_DB.prepare(`${statement} ORDER BY start_at ASC LIMIT 5000`).bind(...values).all()
+  const after = eventPage(url.searchParams.get('after')); if (!after) return deny(env, 'invalidRange', 400)
+  const { rows, next } = pageOf((await env.CALENDAR_DB.prepare(`${statement}${after.sql}${EVENT_ORDER}`).bind(...values, ...after.values).all<Record<string, unknown>>()).results)
   // On the dispatch board, Limited (viewer) staff never see amounts.
   const hide = (row: Record<string, unknown>) => dispatchBoard(env) && principal.roles.get(String(row.department_key)) === 'viewer'
-  return json({ workspaceId, events: rows.results.map((row) => { const event = deps.eventFromRow(row as Record<string, unknown>); return hide(row as Record<string, unknown>) ? { ...event, title: redactMoney(String(event.title ?? '')), description: redactMoney(String(event.description ?? '')), location: redactMoney(String(event.location ?? '')) } : event }) })
+  return json({ workspaceId, next, events: rows.map((row) => { const event = deps.eventFromRow(row); return hide(row) ? { ...event, title: redactMoney(String(event.title ?? '')), description: redactMoney(String(event.description ?? '')), location: redactMoney(String(event.location ?? '')) } : event }) })
 }
 
 /** WCPR's dispatch board: jobs are written only through /api/dispatch (clash, working-day and material checks, audit). */

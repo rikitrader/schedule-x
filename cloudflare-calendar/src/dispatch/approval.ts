@@ -186,7 +186,7 @@ export async function retryUnloggedCancels(env: Env, now = new Date().toISOStrin
 type PendingRow = { request_id: string; event_id: string | null; planned_id: string; kind: 'book' | 'move' | 'cancel'; source: string; proposed_json: string; requester: string; reason: string; created_at: string }
 /** Proposals still waiting, as the board draws them (only departments the caller can see). */
 export async function openProposals(env: Env, visible: (department: string) => boolean): Promise<PendingView[]> {
-  const rows = await env.CALENDAR_DB.prepare("SELECT request_id,event_id,planned_id,kind,source,proposed_json,requester,reason,created_at FROM pending_changes WHERE workspace_id=? AND status='waiting' ORDER BY created_at LIMIT 300").bind(employeeWorkspace(env)).all<PendingRow>()
+  const rows = await env.CALENDAR_DB.prepare("SELECT request_id,event_id,planned_id,kind,source,proposed_json,requester,reason,created_at FROM pending_changes WHERE workspace_id=? AND status='waiting' ORDER BY created_at").bind(employeeWorkspace(env)).all<PendingRow>()
   const out: PendingView[] = []
   for (const row of rows.results) {
     const view = (JSON.parse(row.proposed_json) as Proposal).view; if (!view || !visible(view.departmentKey)) continue

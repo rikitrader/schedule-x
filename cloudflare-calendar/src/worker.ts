@@ -14,6 +14,8 @@ import { isMessageKey, t, type Locale } from './i18n'
 import { changedMeanwhile, copyGone, copyWritten, outdated } from './same-copy'
 import { deletedHere } from './tombstone'
 import { brandName, crmHost, employeeMode, employeeWorkspace, isDefaultTenant, locale, serviceName, timezone, wcprKit, type Env } from './tenant'
+import { EVENT_ORDER, eventPage, pageOf } from './event-pages'
+import { pruneRequestLog } from './request-log'
 import { ClientError, encoder, equalBytes, error, hex, hmacBytes, json, requireSameOrigin, sha256 } from './util'
 
 import { ACCULYNX_SYNC_CRON, catchUp, runAccuLynxSync, syncStatus } from './acculynx-sync'
@@ -50,7 +52,8 @@ async function listEvents(request: Request, env: Env) {
   const url = new URL(request.url); const admin = await isAdmin(request, env); const workspaceId = workspaceForRequest(request, admin); const from = url.searchParams.get('from'); const to = url.searchParams.get('to'); let statement = 'SELECT * FROM calendar_events WHERE workspace_id = ?'; const values: string[] = [workspaceId]
   if (!admin) statement += " AND calendar_id = 'public'"
   if (from && to) { statement += ' AND end_at >= ? AND start_at <= ?'; values.push(from, to) }
-  statement += ' ORDER BY start_at ASC LIMIT 5000'; const result = await env.CALENDAR_DB.prepare(statement).bind(...values).all(); return json({ workspaceId, events: result.results.map((row) => eventFromRow(row as EventRow)) })
+  const after = eventPage(url.searchParams.get('after')); if (!after) return error(t(locale(env), 'invalidRange'), 400)
+  const { rows, next } = pageOf((await env.CALENDAR_DB.prepare(`${statement}${after.sql}${EVENT_ORDER}`).bind(...values, ...after.values).all<EventRow>()).results); return json({ workspaceId, next, events: rows.map((row) => eventFromRow(row)) })
 }
 
 /** `when`: the CRM hears of a change only if the change itself was written. */
@@ -96,7 +99,10 @@ async function handleInternalApi(request: Request, env: Env) {
   if (employeeMode(env) && workspaceId !== employeeWorkspace(env)) return error('Ruta no encontrada.', 404)
   if (request.method !== 'GET' && !/^[A-Za-z0-9][A-Za-z0-9_-]{7,127}$/u.test(requestId)) return error('Identificador de solicitud inválido.', 400)
   if (request.method !== 'GET') { const replay = await env.CALENDAR_DB.prepare('SELECT response_status as status,response_json as body FROM calendar_service_requests WHERE request_id=? AND workspace_id=?').bind(requestId, workspaceId).first<{ status: number; body: string | null }>(); if (replay) return new Response(replay.body, { status: replay.status, headers: replay.body ? { 'content-type': 'application/json; charset=utf-8' } : {} }) }
-  if (request.method === 'GET' && !eventId) { const rows = await env.CALENDAR_DB.prepare('SELECT * FROM calendar_events WHERE workspace_id=? ORDER BY start_at,id LIMIT 5000').bind(workspaceId).all(); return json({ workspaceId, events: rows.results.map((row) => eventFromRow(row as EventRow)) }) }
+  if (request.method === 'GET' && !eventId) {
+    const after = eventPage(url.searchParams.get('after')); if (!after) return error('Ruta no encontrada.', 400)
+    const { rows, next } = pageOf((await env.CALENDAR_DB.prepare(`SELECT * FROM calendar_events WHERE workspace_id=?${after.sql}${EVENT_ORDER}`).bind(workspaceId, ...after.values).all<EventRow>()).results); return json({ workspaceId, next, events: rows.map((row) => eventFromRow(row)) })
+  }
   // The dispatch board guards CRM writes (revision, unsent board changes, crew clashes) and audits each one.
   const remember = async (result: CrmResult, wrap: boolean) => {
     const row = wrap && result.status === 200 ? await env.CALENDAR_DB.prepare('SELECT * FROM calendar_events WHERE workspace_id=? AND id=?').bind(workspaceId, eventId).first() : null
@@ -191,7 +197,7 @@ function dispatchHtml(response: Response, env: Env) {
 async function handleApi(request: Request, env: Env, ctx: ExecutionContext) {
   const url = new URL(request.url)
   if (url.pathname.startsWith('/api/internal/')) return handleInternalApi(request, env)
-  if (url.pathname === '/api/health' && request.method === 'GET') { const db = await env.CALENDAR_DB.prepare('SELECT 1 AS ok').first<{ ok: number }>(); return json({ ok: db?.ok === 1, service: serviceName(env), crmSyncConfigured: Boolean(env.CALENDAR_SYNC_SECRET && env.CRM_WEBHOOK_URL), ...(await syncStatus(env).then((status) => (status ? { acculynxSync: status } : {}))) }) }
+  if (url.pathname === '/api/health' && request.method === 'GET') { const db = await (async () => env.CALENDAR_DB.prepare('SELECT 1 AS ok').first<{ ok: number }>())().catch((caught: unknown) => { console.error('health_database_failed', String(caught).slice(0, 300)); return null }); if (!db) return json({ ok: false, service: serviceName(env) }, 503); return json({ ok: db.ok === 1, service: serviceName(env), crmSyncConfigured: Boolean(env.CALENDAR_SYNC_SECRET && env.CRM_WEBHOOK_URL), ...(await syncStatus(env).then((status) => (status ? { acculynxSync: status } : {}))) }) }
   if (url.pathname === '/api/auth/session' && request.method === 'GET') return json({ authenticated: await isAdmin(request, env) })
   if (url.pathname === '/api/auth/login' && request.method === 'POST') { if (!requireSameOrigin(request)) return error('Origen no autorizado.', 403); if (hubRequired(env)) return error('Inicia sesión desde el hub.', 403); return adminPasswordLogin(request, env, await readJson(request) as { password?: unknown }) }
   if (url.pathname === '/api/auth/logout' && request.method === 'POST') { if (!requireSameOrigin(request)) return error('Origen no autorizado.', 403); return adminPasswordLogout(request, env) }
@@ -285,9 +291,12 @@ export default {
     if (url.protocol === 'http:') { url.protocol = 'https:'; return new Response(null, { status: 301, headers: { location: url.toString(), 'strict-transport-security': HSTS } }) }
     let response: Response
     try { response = await route(request, env, ctx) }
-    catch (caught) { console.error('request_failed', caught instanceof Error ? caught.message : 'unknown'); if (url.pathname.startsWith('/api/')) { const message = caught instanceof Error ? caught.message : 'Error inesperado.'; response = caught instanceof ClientError ? error(message, caught.status) : error(message, message.includes('JSON') || message.includes('válid') || message.includes('límite') ? 400 : 500) } else response = new Response('Internal Server Error', { status: 500 }) }
+    catch (caught) { console.error('request_failed', caught instanceof Error ? caught.message : 'unknown'); if (url.pathname.startsWith('/api/')) {
+      // Only messages written for people go out. Anything else (a database error) stays in the log.
+      response = caught instanceof ClientError ? error(caught.message, caught.status) : caught instanceof SyntaxError ? error(t(locale(env), 'mustBeJson'), 400) : error(t(locale(env), 'unexpected'), 500)
+    } else response = new Response('Internal Server Error', { status: 500 }) }
     const headers = new Headers(response.headers); headers.set('strict-transport-security', HSTS)
     return new Response(response.body, { status: response.status, statusText: response.statusText, headers })
   },
-  async scheduled(event: ScheduledController, env: Env, ctx: ExecutionContext) { const minute = new Date(event.scheduledTime).getUTCMinutes(); ctx.waitUntil(event.cron === ACCULYNX_SYNC_CRON ? runAccuLynxSync(env, outboxStatement) : minute % 5 === 3 ? catchUp(env, outboxStatement) : Promise.all([drainWebhookOutbox(env), retryUnloggedCancels(env).catch((caught) => console.error('unlogged_cancel_retry_failed', String(caught).slice(0, 200))), ...(minute % 10 === 0 ? [reconcilePending(env).catch((caught) => console.error('pending_reconcile_failed', String(caught).slice(0, 200)))] : [])])) },
+  async scheduled(event: ScheduledController, env: Env, ctx: ExecutionContext) { const minute = new Date(event.scheduledTime).getUTCMinutes(); ctx.waitUntil(event.cron === ACCULYNX_SYNC_CRON ? runAccuLynxSync(env, outboxStatement) : minute % 5 === 3 ? catchUp(env, outboxStatement) : Promise.all([drainWebhookOutbox(env), pruneRequestLog(env).catch((caught) => console.error('request_log_prune_failed', String(caught).slice(0, 200))), retryUnloggedCancels(env).catch((caught) => console.error('unlogged_cancel_retry_failed', String(caught).slice(0, 200))), ...(minute % 10 === 0 ? [reconcilePending(env).catch((caught) => console.error('pending_reconcile_failed', String(caught).slice(0, 200)))] : [])])) },
 } satisfies ExportedHandler<Env>
