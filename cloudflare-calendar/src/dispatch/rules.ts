@@ -55,8 +55,13 @@ export const shortDate = (date: string) => formatDate(date, { month: 'short', da
 /** "3380 East Chevy Chase Drive, Glendale, CA, 91206" → "Glendale". */
 export const cityOf = (location: string) => location.match(/([^,]+),\s*CA\b/u)?.[1].trim() || location
 
+/** An AccuLynx visit: a person's own appointment (estimate, leak check, meeting), not crew labor or a delivery. */
+export const isVisit = (text: string) => /· (?:Appointment|Personal)\nAccuLynx #[\w-]+$/u.test(text)
+
 /** AccuLynx has no service type, so an untouched job gets a best guess from its words; saving the job settles it. */
 export function guessService(text: string): Service {
+  // A visit's notes are what the customer called about ("roof leak", "wants a new roof"), not work for a crew: read its name only.
+  if (isVisit(text)) text = text.split('\n', 1)[0]
   if (/· (?:CrewLabor|MaterialDelivery)\b/u.test(text) || /\b(?:install|re-?roof(?:ing)?|tear-?off|new roof)\b/iu.test(text)) return 'Installation'
   if (/\b(?:follow[- ]?up|warranty|final walk|punch list)\b/iu.test(text)) return 'Follow-up'
   if (/\b(?:repairs?|leaks?|leaking|patch|tarp)\b/iu.test(text)) return 'Repair'

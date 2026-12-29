@@ -2,10 +2,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import worker, { DispatchRpc } from '../worker'
 import type { Env } from '../tenant'
 import { __resetHubCache } from '../hub'
+import { reconcilePending } from './approved'
 import { runAccuLynxSync, type OutboxFn } from '../acculynx-sync'
 import { calendarSchema, createD1 } from '../test/d1'
 import { sha256 } from '../util'
-import { isProduction, type ScheduleRequest } from './approval'
+import { isProduction, type ScheduleRequest, retryUnloggedCancels } from './approval'
 
 const seeds = import.meta.glob('../../seeds/*.sql', { query: '?raw', import: 'default', eager: true }) as Record<string, string>
 const ORIGIN = 'https://calendar.example'; const WS = 'workspace-test-1'; const SECRET = 'calendar-sync-secret-that-is-at-least-32-bytes'
@@ -13,6 +14,9 @@ const LEVELS: Record<string, { level: number; departments: string[] }> = { owner
 type TestEnv = Env & { CALENDAR_DB: ReturnType<typeof createD1> }
 const ctx = { waitUntil: (promise: Promise<unknown>) => void promise.catch(() => undefined) } as unknown as ExecutionContext
 const READY = { ok: true, needsMaterial: true, reasons: [], earliest: null, exception: null, workOrders: ['WO-1'] }
+
+/** A service binding's method: it can be called, but it has no call/apply/bind (the runtime sends those to the other Worker, which refuses). */
+const asRpc = <T extends object>(fn: T): T => new Proxy(fn, { get: (target, key) => { if (key === 'call' || key === 'apply' || key === 'bind') throw new TypeError(`The RPC receiver does not implement the method "${key}".`); return Reflect.get(target, key) } })
 
 /** Work Orders stand-in: one request id per source reference (as the real one), cancels applied at once. */
 function workOrders(answer?: (r: ScheduleRequest) => unknown) {
@@ -23,7 +27,7 @@ function workOrders(answer?: (r: ScheduleRequest) => unknown) {
     if (!ids.has(r.sourceRef)) ids.set(r.sourceRef, `CR-${String(ids.size + 101).padStart(6, '0')}`)
     return { id: ids.get(r.sourceRef), status: 'waiting', message: 'Waiting for approval.' }
   })
-  return { readiness: vi.fn(async () => READY), requestSchedule }
+  return { readiness: vi.fn(async () => READY), requestSchedule: asRpc(requestSchedule) }
 }
 function makeEnv(extra: Record<string, unknown> = {}) {
   const db = createD1(...calendarSchema, seeds['../../seeds/wcpr.sql'])
@@ -33,7 +37,7 @@ function makeEnv(extra: Record<string, unknown> = {}) {
 }
 let env: TestEnv
 beforeEach(() => { __resetHubCache(); env = makeEnv() })
-afterEach(() => vi.unstubAllGlobals())
+afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers() })
 
 async function dispatch(method: string, path: string, body?: unknown, on: TestEnv = env) {
   const response = await worker.fetch(new Request(`${ORIGIN}/api/dispatch${path}`, { method, headers: { origin: ORIGIN, 'content-type': 'application/json', cookie: 'hub_session=office' }, body: body === undefined ? undefined : JSON.stringify(body) }), on, ctx)
@@ -204,9 +208,58 @@ describe('the audit log', () => {
   })
 })
 
+it('a rejected change can be asked again as a new request; two clicks are still one', async () => {
+  const job = await booked(); const move = { timing: { date: '2027-03-03', time: 540, minutes: 120 }, reason: 'Material late' }
+  const first = await dispatch('PUT', `/jobs/${job.id}`, move); const twice = await dispatch('PUT', `/jobs/${job.id}`, move)
+  expect(twice.body.pending.requestId).toBe(first.body.pending.requestId)
+  await rpc().clearPending({ requestId: first.body.pending.requestId, boardEventId: job.id })
+  const again = await dispatch('PUT', `/jobs/${job.id}`, { ...move, reason: 'Material is here now' })
+  expect(again.status).toBe(202); expect(again.body.pending.requestId).not.toBe(first.body.pending.requestId)
+})
+
+it('a second person asking for a change that already waits gets that request, not an error', async () => {
+  const job = await booked(); const move = { timing: { date: '2027-03-03', time: 540, minutes: 120 } }
+  const first = await dispatch('PUT', `/jobs/${job.id}`, { ...move, reason: 'Material late' }); const second = await dispatch('PUT', `/jobs/${job.id}`, { ...move, reason: 'Said another way' })
+  expect(second.status).toBe(202); expect(second.body.pending.requestId).toBe(first.body.pending.requestId); expect(asked()).toHaveLength(1)
+  expect(second.body.pending.message).not.toContain('Not saved'); const third = await dispatch('PUT', `/jobs/${job.id}`, { ...move, notes: 'Gate code 77', reason: 'Again' }); expect(third.body.pending.message).toContain('Not saved: your notes')
+})
+
+it('a job canceled on the board leaves it even when Work Orders refuses to log the cancel', async () => {
+  const job = await booked(); env.WORKORDERS = workOrders(() => ({ id: null, status: 'refused', message: 'Unknown job.' })) as never
+  expect((await dispatch('PUT', `/jobs/${job.id}`, { status: 'Canceled', reason: 'Customer canceled' })).status).toBe(200)
+})
+
+it('a cancel Work Orders missed is not sent over a newer booking: it waits for the answer, then goes or is dropped', async () => {
+  for (const answer of ['approved', 'rejected']) {
+    env = makeEnv(); const job = await booked(); const up = env.WORKORDERS; env.WORKORDERS = undefined
+    expect((await dispatch('PUT', `/jobs/${job.id}`, { status: 'Canceled', reason: 'Rain' })).status).toBe(200); env.WORKORDERS = up
+    const back = await dispatch('PUT', `/jobs/${job.id}`, { status: 'Scheduled', timing: { date: '2027-03-04', time: 540, minutes: 120 }, reason: 'Back on' }); expect(back.status).toBe(202)
+    const cancels = () => asked().filter((r) => r.kind === 'cancel').length; await retryUnloggedCancels(env); expect(cancels()).toBe(0)
+    const requestId = back.body.pending.requestId
+    if (answer === 'approved') expect(await rpc().applyApprovedChange({ requestId, boardEventId: job.id, date: '2027-03-04', days: 1, time: 540, minutes: 120, assignee: 'Crew A', service: 'Installation' })).toEqual({ ok: true })
+    else await rpc().clearPending({ requestId, status: 'rejected' })
+    await retryUnloggedCancels(env); expect(cancels()).toBe(answer === 'approved' ? 0 : 1); expect(count("SELECT COUNT(*) FROM unlogged_cancels WHERE status='waiting'")).toBe(0)
+  }
+})
+
+it('a proposal Work Orders closed while the board was unreachable stops showing', async () => {
+  const job = await booked(); const made = await dispatch('PUT', `/jobs/${job.id}`, { timing: { date: '2027-03-03', time: 540, minutes: 120 }, reason: 'Rain' }); const id = made.body.pending.requestId
+  env.WORKORDERS = { ...workOrders(), requestStatus: async (ids: string[]) => ids.map((x) => ({ id: x, status: 'rejected' })) } as never
+  expect(await reconcilePending(env)).toEqual({ cleared: 1 }); expect(count(`SELECT COUNT(*) FROM pending_changes WHERE request_id='${id}' AND status='waiting'`)).toBe(0)
+})
+
+it('a typed AccuLynx job number links the job, so Work Orders knows which one to approve', async () => {
+  const lookup = vi.fn(async (number: string) => (number === '9009' ? { acculynxId: 'acx-9009' } : { error: `Job ${number} is not in Work Orders.` }))
+  env.WORKORDERS = { ...workOrders(), jobByNumber: lookup } as never
+  const book = (jobNumber: string) => dispatch('POST', '/jobs', { ...install('Reroof Ruiz', '2027-03-02'), jobNumber, reason: 'Customer is ready' })
+  const unknown = await book('77'); expect(unknown.status).toBe(409); expect(unknown.body.error).toContain('not in Work Orders'); expect(asked()).toHaveLength(0)
+  expect((await book('# 9009')).status).toBe(202); expect(asked()[0].acculynxId).toBe('acx-9009')
+  lookup.mockRejectedValueOnce(new Error('down')); expect((await book('9009')).status).toBe(503)
+})
+
 describe('AccuLynx sync with the gate on', () => {
   const outbox: OutboxFn = (e, workspaceId, eventId, eventType, payload, now) => e.CALENDAR_DB.prepare("INSERT INTO calendar_webhook_outbox (id,workspace_id,event_id,event_type,payload_json,status,attempts,next_attempt_at,created_at,updated_at) VALUES (?,?,?,?,?,'pending',0,?,?,?)").bind(crypto.randomUUID(), workspaceId, eventId, eventType, JSON.stringify(payload), now, now, now)
-  function stub(items: Array<{ id: string; start: string; eventType: string; title?: string }>) {
+  function stub(items: Array<{ id: string; start: string; eventType: string; title?: string; notes?: string; jobId?: string; allDay?: string; end?: string }>) {
     vi.stubGlobal('fetch', vi.fn(async (url: string) => {
       const u = new URL(url)
       if (u.pathname.endsWith('/calendars')) return Response.json({ count: 1, items: [{ id: 'c1', name: 'Field Calendar' }] })
@@ -245,6 +298,108 @@ describe('AccuLynx sync with the gate on', () => {
     expect(count('SELECT COUNT(*) FROM calendar_events', on)).toBe(0)
   })
 
+  it('puts a visit on the board at once, whatever the customer wrote in the lead notes (2026-12-28)', async () => {
+    const on = synced()
+    stub([{ id: 'v1', start: '2027-01-13T17:00:00Z', eventType: 'Appointment', title: 'Kim, Lee', notes: 'Lead Notes: roof leak, wants a repair and a new roof' }, { id: 'v2', start: '2027-01-14T17:00:00Z', eventType: 'Personal', title: 'PATIO LEAK' }])
+    expect(await run(on, '2026-12-28T20:00:00Z')).toMatchObject({ ok: true, created: 2, held: 0, refused: 0, requestFailures: 0 })
+    expect(asked(on)).toHaveLength(0); expect(count('SELECT COUNT(*) FROM calendar_events', on)).toBe(2)
+    // The office can move it on the board without an approval, and a person can still make it a crew job, which needs one.
+    const id = String(on.CALENDAR_DB.raw.prepare("SELECT id FROM calendar_events WHERE title='Kim, Lee'").get()!.id)
+    expect((await dispatch('PUT', `/jobs/${id}`, { service: 'Inspection', timing: { date: '2027-01-15', time: 540, minutes: 120 } }, on)).status).toBe(200)
+    expect((await dispatch('PUT', `/jobs/${id}`, { service: 'Repair', reason: 'Sold: fix the leak' }, on)).status).toBe(202)
+  })
+
+  it('places the visits that were stuck since 2026-12-18 on the next run', async () => {
+    const on = synced({ WORKORDERS: workOrders(() => { throw new Error('down') }) }); const visit = { id: 'v1', start: '2027-01-13T17:00:00Z', eventType: 'Appointment', title: 'Kim, Lee', notes: 'Lead Notes: roof leak' }
+    stub([visit]); await run(on, '2026-12-28T20:00:00Z')
+    on.CALENDAR_DB.raw.prepare('DELETE FROM calendar_events').run(); on.CALENDAR_DB.raw.prepare('DELETE FROM acculynx_appointments').run()
+    on.CALENDAR_DB.raw.prepare("INSERT INTO acculynx_requests (source_ref,appointment_id,fingerprint,event_id,status,attempts,updated_at) VALUES ('acculynx:v1:x','v1','x','e1','failed',31,'2026-12-28')").run()
+    expect(await run(on, '2026-12-29T01:00:00Z')).toMatchObject({ ok: true, created: 1, requestFailures: 0 })
+  })
+
+  it('sends the AccuLynx job id, asks a refusal again, and shows it on the board until it is settled', async () => {
+    const on = synced({ WORKORDERS: workOrders(() => ({ id: null, status: 'refused', message: 'Job is not in Work Orders.' })) })
+    stub([{ id: 'crew-1', jobId: 'job-9', start: '2027-01-13T17:00:00Z', eventType: 'CrewLabor', title: 'Ruiz tear-off' }])
+    expect(await run(on, '2026-12-28T20:00:00Z')).toMatchObject({ ok: true, created: 0, refused: 1 })
+    expect(asked(on)[0]).toMatchObject({ acculynxId: 'job-9' })
+    const board = async () => (await dispatch('GET', '/board?from=2027-01-11&to=2027-01-15', undefined, on)).body.missing
+    expect(await board()).toEqual([{ date: '2027-01-13', title: 'Ruiz tear-off', departmentKey: 'operations', message: 'Job is not in Work Orders.' }])
+    on.WORKORDERS = workOrders() as never
+    expect(await run(on, '2026-12-29T01:00:00Z')).toMatchObject({ ok: true, held: 1, refused: 0 }); expect(await board()).toEqual([])
+  })
+
+  // Findings of the independent review, 2026-12-28.
+  const crewDay = (extra = {}) => ({ id: 'crew-1', jobId: 'job-9', start: '2027-01-13T17:00:00Z', eventType: 'CrewLabor', title: 'Ruiz tear-off', ...extra })
+  const approve = async (on: TestEnv) => { const p = on.CALENDAR_DB.raw.prepare("SELECT request_id, planned_id, proposed_json FROM pending_changes WHERE status='waiting'").get() as { request_id: string; planned_id: string; proposed_json: string }; const v = JSON.parse(p.proposed_json).view
+    expect(await rpc(on).applyApprovedChange({ requestId: p.request_id, boardEventId: p.planned_id, date: v.date, days: 1, time: v.time, minutes: v.minutes, assignee: 'Field Calendar', service: 'Installation' })).toEqual({ ok: true }); return p.planned_id }
+  const starts = (on: TestEnv) => on.CALENDAR_DB.raw.prepare('SELECT start_at FROM calendar_events').all().map((row) => String(row.start_at).slice(0, 10))
+
+  it('an approved entry keeps its AccuLynx job, so moving it needs no number; removed in AccuLynx, it leaves the board even when Work Orders refuses the cancel', async () => {
+    const on = synced(); stub([crewDay()]); await run(on, '2026-12-28T20:00:00Z'); const id = await approve(on)
+    expect((await dispatch('PUT', `/jobs/${id}`, { timing: { date: '2027-01-14', time: 540, minutes: 120 }, reason: 'Rain' }, on)).status).toBe(202); expect(asked(on)[1].acculynxId).toBe('job-9')
+    on.WORKORDERS = workOrders(() => ({ id: null, status: 'refused', message: 'Unknown job.' })) as never; stub([])
+    expect(await run(on, '2026-12-29T01:00:00Z')).toMatchObject({ ok: true, deleted: 1 }); expect(starts(on)).toEqual([])
+    expect(asked(on)[0]).toMatchObject({ kind: 'cancel', acculynxId: 'job-9' })
+  })
+
+  it('a date AccuLynx goes back to is asked again, never written on the old approval; a rejected one is not asked again', async () => {
+    const on = synced(); const a = crewDay(); const b = crewDay({ start: '2027-01-14T17:00:00Z' })
+    stub([a]); await run(on, '2026-12-28T20:00:00Z'); await approve(on); stub([b]); await run(on, '2026-12-29T01:00:00Z'); await approve(on); expect(starts(on)).toEqual(['2027-01-14'])
+    stub([a]); expect(await run(on, '2026-12-29T14:00:00Z')).toMatchObject({ updated: 0, held: 1 }); expect(asked(on)).toHaveLength(3); expect(starts(on)).toEqual(['2027-01-14'])
+    const waiting = on.CALENDAR_DB.raw.prepare("SELECT request_id FROM pending_changes WHERE status='waiting'").get() as { request_id: string }
+    await rpc(on).clearPending({ requestId: waiting.request_id }); await run(on, '2026-12-29T20:00:00Z'); expect(asked(on)).toHaveLength(3)
+    // Only waiting (never approved) and overtaken: asked again too.
+    const two = synced(); stub([a]); await run(two, '2026-12-28T20:00:00Z'); stub([b]); await run(two, '2026-12-29T01:00:00Z'); stub([a]); await run(two, '2026-12-29T14:00:00Z')
+    expect(asked(two)).toHaveLength(3); expect(count("SELECT COUNT(*) FROM pending_changes WHERE status='waiting'", two)).toBe(1)
+  })
+
+  it('an entry without a type, or on a crew\'s own calendar, is crew work when its notes say so', async () => {
+    const notes = 'Tear-off and install'; const plain = synced(); stub([crewDay({ eventType: '', title: 'Ruiz', notes })])
+    expect(await run(plain, '2026-12-28T20:00:00Z')).toMatchObject({ created: 0, held: 1 })
+    const own = synced({ CREW: { catalog: async () => ({ crews: [{ name: 'field calendar' }] }) } }); stub([crewDay({ eventType: 'Appointment', title: 'Ruiz', notes })])
+    expect(await run(own, '2026-12-28T20:00:00Z')).toMatchObject({ created: 0, held: 1 })
+  })
+
+  it('a visit on a crew\'s calendar is asked for as the work in its notes, so a later move is held too', async () => {
+    const own = synced({ CREW: { catalog: async () => ({ crews: [{ name: 'Field Calendar' }] }) } }); const visit = (start: string) => crewDay({ eventType: 'Appointment', title: 'Ruiz', notes: 'Tear-off and install', start })
+    stub([visit('2027-01-13T17:00:00Z')]); await run(own, '2026-12-28T20:00:00Z'); expect(asked(own)[0].service).toBe('Installation'); await approve(own)
+    stub([visit('2027-01-14T17:00:00Z')]); expect(await run(own, '2026-12-29T01:00:00Z')).toMatchObject({ updated: 0, held: 1 }); expect(starts(own)).toEqual(['2027-01-13'])
+    // The crew app is down: nobody can say whose calendar it is, so it waits and is listed; a plain visit goes on.
+    const down = synced({ CREW: { catalog: async () => { throw new Error('down') } } }); stub([visit('2027-01-13T17:00:00Z'), crewDay({ id: 'v', eventType: 'Appointment', title: 'Meet Ann', notes: '' })])
+    expect(await run(down, '2026-12-28T20:00:00Z')).toMatchObject({ created: 1, deferred: 1 }); expect((await dispatch('GET', '/board?from=2027-01-11&to=2027-01-15', undefined, down)).body.missing).toHaveLength(1)
+  })
+
+  it('an entry removed, put back, approved and removed again tells Work Orders both times', async () => {
+    const on = synced(); const cancels = () => asked(on).filter((r) => r.kind === 'cancel').length
+    stub([crewDay()]); await run(on, '2026-12-28T20:00:00Z'); await approve(on); stub([]); await run(on, '2026-12-29T01:00:00Z'); expect(cancels()).toBe(1)
+    stub([crewDay()]); await run(on, '2026-12-29T14:00:00Z'); await approve(on); stub([]); expect(await run(on, '2026-12-29T20:00:00Z')).toMatchObject({ deleted: 1 }); expect(cancels()).toBe(2)
+  })
+
+  it('a person\'s newer change stands over AccuLynx\'s; once that is rejected, AccuLynx\'s date is asked again', async () => {
+    const on = synced(); stub([crewDay()]); await run(on, '2026-12-28T20:00:00Z'); const id = await approve(on)
+    stub([crewDay({ start: '2027-01-14T17:00:00Z' })]); await run(on, '2026-12-29T01:00:00Z')
+    const old = on.CALENDAR_DB.raw.prepare("SELECT request_id FROM pending_changes WHERE status='waiting'").get() as { request_id: string }
+    await rpc(on).clearPending({ requestId: old.request_id, status: 'replaced' }) // Work Orders does this while it takes the person's request
+    vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-12-29T02:00:00Z') }) // the sync runs above are on this clock too
+    const mine = await dispatch('PUT', `/jobs/${id}`, { timing: { date: '2027-01-15', time: 540, minutes: 120 }, reason: 'Other day' }, on); expect(mine.status).toBe(202)
+    const n = asked(on).length; expect(await run(on, '2026-12-29T14:00:00Z')).toMatchObject({ held: 1 }); expect(asked(on)).toHaveLength(n)
+    await rpc(on).clearPending({ requestId: mine.body.pending.requestId, status: 'rejected' }); await run(on, '2026-12-29T20:00:00Z'); expect(asked(on)).toHaveLength(n + 1); expect(asked(on)[n].date).toBe('2027-01-14')
+  })
+
+  it('refused moves cannot keep a new entry waiting', async () => {
+    const on = synced({ SCHEDULE_APPROVAL: 'off' }); const many = (start: string) => Array.from({ length: 40 }, (_, i) => crewDay({ id: `u${i}`, title: `Move ${i}`, start })); stub(many('2027-01-13T17:00:00Z')); await run(on, '2026-12-28T20:00:00Z')
+    on.SCHEDULE_APPROVAL = 'on'; on.WORKORDERS = workOrders((r) => (r.date === '2027-01-14' ? { id: null, status: 'refused', message: 'No.' } : { id: 'CR-GOOD', status: 'waiting', message: '' })) as never; stub(many('2027-01-14T17:00:00Z')); await run(on, '2026-12-29T01:00:00Z')
+    stub([...many('2027-01-14T17:00:00Z'), crewDay({ id: 'new', title: 'New', start: '2027-01-12T17:00:00Z' })]); expect(await run(on, '2026-12-29T14:00:00Z')).toMatchObject({ held: 1, refused: 1, deferred: 39 })
+  })
+
+  it('refused entries cannot use up the calls of a new one, and what did not fit is shown', async () => {
+    const on = synced({ WORKORDERS: workOrders(() => ({ id: null, status: 'refused', message: 'No.' })) }); const many = Array.from({ length: 41 }, (_, i) => crewDay({ id: `r${i}`, title: `Refused ${i}` }))
+    stub(many); expect(await run(on, '2026-12-28T20:00:00Z')).toMatchObject({ refused: 2, deferred: 39, waitingTurn: 39 })
+    expect((await dispatch('GET', '/board?from=2027-01-11&to=2027-01-15', undefined, on)).body.missing).toHaveLength(41)
+    on.WORKORDERS = workOrders((r) => (r.sourceRef.includes(':good:') ? { id: 'CR-GOOD', status: 'waiting', message: '' } : { id: null, status: 'refused', message: 'No.' })) as never
+    stub([...many.slice(0, 2), crewDay({ id: 'good', title: 'New' })]); expect(await run(on, '2026-12-29T01:00:00Z')).toMatchObject({ held: 1 })
+  })
+
   it('holds a move of a synced production job and keeps the live one', async () => {
     const on = synced(); on.SCHEDULE_APPROVAL = 'off'
     stub([{ id: 'appt-crew', start: '2027-03-02T17:00:00Z', eventType: 'CrewLabor' }]); await run(on, '2026-12-01T14:00:00Z')
@@ -267,9 +422,19 @@ describe('CRM writes with the gate on', () => {
   }
   it('sends a CRM move of a production job for approval and keeps the board copy', async () => {
     const job = await booked(); env.CALENDAR_DB.raw.prepare("UPDATE calendar_webhook_outbox SET status='delivered'").run()
-    const moved = await signed('PUT', job.id, { title: 'Reroof Ruiz', start: '2027-03-02T13:00-08:00[America/Los_Angeles]', end: '2027-03-02T15:00-08:00[America/Los_Angeles]', calendarId: 'team', revision: 1 })
+    const moved = await signed('PUT', job.id, { title: 'Reroof Ruiz', start: '2027-03-02T13:00-08:00[America/Los_Angeles]', end: '2027-03-02T15:00-08:00[America/Los_Angeles]', calendarId: 'team', revision: Number(env.CALENDAR_DB.raw.prepare('SELECT revision FROM calendar_events WHERE id=?').get(job.id)!.revision) })
     expect(moved.status).toBe(409); expect(moved.body).toMatchObject({ error: 'approval_required', pending: 'CR-000101' })
     expect(asked()[0]).toMatchObject({ source: 'api', kind: 'move', time: 780, requester: { name: 'CRM' } }); expect(startOf(job.id)).toBe('2027-03-02T09:00-08:00[America/Los_Angeles]')
+  })
+})
+
+describe('a crew job left on "Inspection"', () => {
+  it('is refused with the way out, unless its name says inspection; the approval is never skipped by a label', async () => {
+    env.CALENDAR_DB.raw.prepare("INSERT INTO calendar_events (workspace_id,id,title,start_at,end_at,is_all_day,calendar_id,description,location,source,revision,created_at,updated_at,department_key) VALUES (?,'old','Old roof',?,?,0,'team','','','calendar',1,'x','x','operations')").run(WS, `${new Date(Date.now() - 5 * 864e5).toISOString().slice(0, 10)}T09:00-08:00[America/Los_Angeles]`, `${new Date(Date.now() - 5 * 864e5).toISOString().slice(0, 10)}T10:00-08:00[America/Los_Angeles]`)
+    env.CALENDAR_DB.raw.prepare("INSERT INTO dispatch_jobs (workspace_id,id,is_request,department_key,service,assignee,status,created_at,updated_at) VALUES (?,'old',0,'operations','Installation','Crew A','Complete','x','x')").run(WS)
+    const book = (title: string, extra = {}) => dispatch('POST', '/jobs', { title, location: '12 Oak St', departmentKey: 'operations', timing: { date: '2027-03-02', time: title.startsWith('Re') ? 540 : 780, minutes: 60 }, service: 'Inspection', assignee: 'Crew A', ...extra })
+    const no = await book('Tear-off and re-roof'); expect(no.status).toBe(409); expect(no.body.error).toContain('Choose Installation or Repair')
+    expect((await book('Leak inspection')).status).toBe(201); expect((await book('Re-roof Diaz', { assignee: 'Pat Sales' })).status).toBe(201)
   })
 })
 

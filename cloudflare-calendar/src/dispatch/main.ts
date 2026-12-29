@@ -2,7 +2,7 @@ import './dispatch.css'
 import { $, ApiError, api, toast, type Role, type Session } from './client'
 import { jobDialog, type DialogContext, type Prefill } from './job-dialog'
 import { activityPanel, messagePanel, requestsPanel, systemsPanel } from './panels'
-import { SERVICES, addDays, weekday, type Job, type PendingView } from './rules'
+import { SERVICES, addDays, shortDate, weekday, type Job, type PendingView } from './rules'
 import { UNASSIGNED, applyFilters, boardHtml, esc, legendHtml, onDay, period, plural, sideHtml, stepDay, type Mode } from './view'
 
 const timezone = document.body.dataset.timezone || 'America/Los_Angeles'
@@ -37,12 +37,15 @@ function render() {
 
 function notice(message: string, signIn = false) { const node = $('notice'); node.hidden = !message; node.textContent = message; if (signIn) { const link = document.createElement('a'); link.href = '/'; link.textContent = ' Sign in again'; node.insertAdjacentElement('beforeend', link) } }
 
+/** Jobs the last AccuLynx sync could not put here: said out loud, because an empty day looks the same as a free one. */
+const missingText = (list: Array<{ date: string; title: string; message: string }>) => (list.length ? `AccuLynx changes not on this calendar yet: ${list.map((m) => `${m.title}, ${shortDate(m.date)} (${m.message})`).join('; ')}` : '')
+
 async function load() {
   const turn = ++loading; const view = period(mode, day)
   try {
-    const data = await api<{ jobs: Job[]; requests: Job[]; crews: string[]; pending?: PendingView[] }>(`/api/dispatch/board?from=${view.from}&to=${view.to}`)
+    const data = await api<{ jobs: Job[]; requests: Job[]; crews: string[]; pending?: PendingView[]; missing?: Array<{ date: string; title: string; message: string }> }>(`/api/dispatch/board?from=${view.from}&to=${view.to}`)
     if (turn !== loading) return // a newer view was asked for while this one was on its way
-    ;({ jobs, requests, crews } = data); pending = data.pending ?? []; fill('crew', 'All crews', [...crews.map((name): [string, string] => [name, name]), [UNASSIGNED, 'Unassigned']]); notice(''); render()
+    ;({ jobs, requests, crews } = data); pending = data.pending ?? []; fill('crew', 'All crews', [...crews.map((name): [string, string] => [name, name]), [UNASSIGNED, 'Unassigned']]); notice(missingText(data.missing ?? [])); render()
   } catch (caught) { if (turn === loading) notice((caught as Error).message, caught instanceof ApiError && caught.status === 401) }
 }
 function go(nextDay: string, nextMode = mode) { day = nextDay; mode = nextMode; render(); void load() }

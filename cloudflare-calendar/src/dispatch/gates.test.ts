@@ -1,12 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Temporal } from 'temporal-polyfill'
-import worker from '../worker'
+import worker, { drainWebhookOutbox } from '../worker'
 import type { Env } from '../tenant'
 import { __resetHubCache } from '../hub'
 import { runAccuLynxSync, type OutboxFn } from '../acculynx-sync'
 import { calendarSchema, createD1 } from '../test/d1'
 import { sha256 } from '../util'
-import { bookFromEmail, cancelFromEmail, type EmailBooking } from './email-booking'
+import { bookFromEmail, cancelFromEmail, scheduleForDays, type EmailBooking } from './email-booking'
 import { nextOpening, redactMoney } from './rules'
 import { holidaysIn, offDayReason, workingDays } from './work-calendar'
 
@@ -80,7 +80,7 @@ describe('board saves', () => {
     const r = await dispatch('office', 'POST', '/jobs', job('Reroof', '2027-03-02', 540, { service: 'Installation', acculynxJobId: 'acx-9' }), blocked)
     expect(r.status).toBe(409); expect(r.body).toMatchObject({ reasons: ['PO-77 not delivered'], earliest: '2027-03-09' }); expect(r.body.error).toContain('Earliest compliant date: Mar 9')
     expect(count('SELECT COUNT(*) FROM calendar_events', blocked)).toBe(0)
-    expect(blocked.WORKORDERS!.readiness).toHaveBeenCalledWith({ acculynxId: 'acx-9', date: '2027-03-02', stage: 'dispatch' })
+    expect(blocked.WORKORDERS!.readiness).toHaveBeenCalledWith({ acculynxId: 'acx-9', date: '2027-03-02', stage: 'dispatch', moving: { from: null, crew: 'Crew A' } })
     // No AccuLynx job id, or an inspection: no check.
     expect((await dispatch('office', 'POST', '/jobs', job('Reroof', '2027-03-03', 540, { service: 'Installation' }), blocked)).status).toBe(201)
     expect((await dispatch('office', 'POST', '/jobs', job('Look', '2027-03-04', 540, { service: 'Inspection', acculynxJobId: 'acx-9' }), blocked)).status).toBe(201)
@@ -123,6 +123,14 @@ describe('bookings by email', () => {
     expect(r).toMatchObject({ ok: true, ids: ['mail-cal-gate01-1', 'mail-cal-gate01-2', 'mail-cal-gate01-3'], material: 'unverified' })
     expect(env.CALENDAR_DB.raw.prepare("SELECT substr(start_at,1,10) AS d FROM calendar_events ORDER BY id").all().map((row) => row.d)).toEqual(['2027-12-23', '2027-12-27', '2027-12-28'])
     expect(count("SELECT COUNT(*) FROM dispatch_jobs WHERE material_check='unverified'")).toBe(3)
+    // The crew app's own days are taken as they are: Monday to Saturday, and the next Monday stays free for the next week.
+    const crew = { ...mail, ref: 'cal-gate0c', service: 'Inspection', assignee: 'Crew Six', days: 6, consecutive: true }
+    const one = await bookFromEmail(env, { ...crew, date: '2027-03-01' }); expect(one).toMatchObject({ ok: true }); expect(await bookFromEmail(env, { ...crew, ref: 'cal-gate0d', date: '2027-03-08' })).toMatchObject({ ok: true })
+    const live = async () => (await scheduleForDays(env, '2027-03-01', '2027-03-14')).filter((row) => row.assignee === 'Crew Six').map((row) => row.date)
+    expect(await live()).toEqual(['01', '02', '03', '04', '05', '06', '08', '09', '10', '11', '12', '13'].map((d) => `2027-03-${d}`))
+    // The crew app starts one day later: the old entry is no clash and goes with it. Without `replaces` it is one.
+    const later = { ...crew, ref: 'cal-gate0e', date: '2027-03-02', days: 1, time: mail.time + 60 }
+    expect(await bookFromEmail(env, later)).toMatchObject({ ok: false }); expect(await bookFromEmail(env, { ...later, replaces: ['mail-cal-gate0c-2'] })).toMatchObject({ ok: true }); expect((await live()).filter((d) => d === '2027-03-02')).toHaveLength(1); expect(await live()).toHaveLength(12)
     expect(await bookFromEmail(env, { ...mail, ref: 'cal-gate02', date: '2027-12-25' })).toMatchObject({ ok: false, error: expect.stringContaining('not a working day') })
   })
 
@@ -142,7 +150,7 @@ describe('bookings by email', () => {
     const blocked = makeEnv(readiness({ ok: false, needsMaterial: true, reasons: ['Shingles back-ordered'], earliest: '2028-01-10', exception: null, workOrders: [] }))
     const r = await bookFromEmail(blocked, mail)
     expect(r).toMatchObject({ ok: false, error: expect.stringContaining('Earliest compliant date: Jan 10') }); expect(count('SELECT COUNT(*) FROM calendar_events', blocked)).toBe(0)
-    expect(blocked.WORKORDERS!.readiness).toHaveBeenCalledWith({ acculynxId: 'acx-1591', date: '2027-12-23', stage: 'dispatch' })
+    expect(blocked.WORKORDERS!.readiness).toHaveBeenCalledWith({ acculynxId: 'acx-1591', date: '2027-12-23', stage: 'dispatch', moving: { from: null, crew: 'Crew A' } })
     const ready = makeEnv(readiness(READY)); expect(await bookFromEmail(ready, mail)).toMatchObject({ ok: true, material: 'ok' })
     const broken = makeEnv(readiness(new Error('no such method'))); expect(await bookFromEmail(broken, mail)).toMatchObject({ ok: true, material: 'unverified' })
   })
@@ -226,21 +234,41 @@ describe('CRM writes to the board', () => {
     return { status: response.status, body: response.status === 204 ? null : await response.json() as any }
   }
   const crmEvent = (start: string, revision: number) => ({ title: 'First', start: `2027-03-02T${start}-08:00[America/Los_Angeles]`, end: `2027-03-02T${start.replace(/^(\d\d)/u, (h) => String(Number(h) + 1).padStart(2, '0'))}-08:00[America/Los_Angeles]`, calendarId: 'team', revision })
+  const revisionOf = (id: string) => Number(env.CALENDAR_DB.raw.prepare('SELECT revision FROM calendar_events WHERE id=?').get(id)!.revision)
 
   it('keeps the board copy when the CRM has not seen it, refuses clashes, and audits what it applies', async () => {
     const first = (await dispatch('office', 'POST', '/jobs', job('First', '2027-03-02'))).body.job
-    await dispatch('office', 'POST', '/jobs', job('Second', '2027-03-02', 720))
+    await dispatch('office', 'POST', '/jobs', job('Second', '2027-03-02', 720)); const r = revisionOf(first.id)
     // The board's own change is still in the outbox: the CRM write is not applied.
-    expect((await signed(env, 'PUT', first.id, crmEvent('11:00', 2))).body.conflict).toBe(true)
+    expect((await signed(env, 'PUT', first.id, crmEvent('11:00', r + 1))).body.conflict).toBe(true)
     expect(count("SELECT COUNT(*) FROM calendar_audit_log WHERE action='event.sync_conflict'")).toBe(1)
     env.CALENDAR_DB.raw.prepare("UPDATE calendar_webhook_outbox SET status='delivered'").run()
-    const applied = await signed(env, 'PUT', first.id, crmEvent('10:00', 2)); expect(applied.status).toBe(200); expect(applied.body.event.revision).toBe(2)
+    const applied = await signed(env, 'PUT', first.id, crmEvent('10:00', r + 1)); expect(applied.status).toBe(200); expect(applied.body.event.revision).toBe(r + 1)
     expect(JSON.parse(String(env.CALENDAR_DB.raw.prepare("SELECT detail_json FROM calendar_audit_log WHERE action='event.updated' AND actor='crm:sync'").get()!.detail_json))).toMatchObject({ before: { start: '2027-03-02T09:00-08:00[America/Los_Angeles]' }, after: { start: '2027-03-02T10:00-08:00[America/Los_Angeles]' } })
-    expect((await signed(env, 'PUT', first.id, crmEvent('11:00', 1))).body.conflict).toBe(true) // an older revision
-    const clash = await signed(env, 'PUT', first.id, crmEvent('11:00', 3)); expect(clash.status).toBe(409); expect(clash.body.error).toContain('Crew A already has Second')
+    expect((await signed(env, 'PUT', first.id, crmEvent('11:00', r))).body.conflict).toBe(true) // an older revision
+    const clash = await signed(env, 'PUT', first.id, crmEvent('11:00', r + 2)); expect(clash.status).toBe(409); expect(clash.body.error).toContain('Crew A already has Second')
     expect(env.CALENDAR_DB.raw.prepare('SELECT start_at FROM calendar_events WHERE id=?').get(first.id)!.start_at).toBe('2027-03-02T10:00-08:00[America/Los_Angeles]')
-    expect((await signed(env, 'DELETE', first.id, undefined, '?revision=1')).status).toBe(409)
-    expect((await signed(env, 'DELETE', first.id, undefined, '?revision=2')).status).toBe(204)
+    expect((await signed(env, 'DELETE', first.id, undefined, `?revision=${r}`)).status).toBe(409)
+    expect((await signed(env, 'DELETE', first.id, undefined, `?revision=${r + 1}`)).status).toBe(204)
     expect(count("SELECT COUNT(*) FROM calendar_audit_log WHERE action='event.deleted' AND actor='crm:sync'")).toBe(1)
+  })
+  it('the same copy sent again changes nothing: not the entry, not its time stamp, not the log', async () => {
+    const first = (await dispatch('office', 'POST', '/jobs', job('First', '2027-03-02'))).body.job; env.CALENDAR_DB.raw.exec("UPDATE calendar_webhook_outbox SET status='delivered'; UPDATE calendar_events SET updated_at='2026-01-01'")
+    const row = env.CALENDAR_DB.raw.prepare('SELECT * FROM calendar_events').get()!; const same = { title: row.title, start: row.start_at, end: row.end_at, isAllDay: false, calendarId: 'public', description: row.description, location: row.location, revision: row.revision }; const logged = count('SELECT COUNT(*) FROM calendar_audit_log')
+    expect((await signed(env, 'PUT', first.id, same)).status).toBe(200); expect(env.CALENDAR_DB.raw.prepare('SELECT * FROM calendar_events').get()).toEqual(row)
+    expect((await signed(env, 'PUT', first.id, { ...same, revision: Number(row.revision) + 1 })).status).toBe(200); expect(env.CALENDAR_DB.raw.prepare('SELECT revision, updated_at FROM calendar_events').get()).toEqual({ revision: Number(row.revision) + 1, updated_at: '2026-01-01' })
+    expect(count('SELECT COUNT(*) FROM calendar_audit_log')).toBe(logged)
+  })
+  it('a job whose date is cleared and given again tells the CRM a newer revision, or the CRM would delete it', async () => {
+    const first = (await dispatch('office', 'POST', '/jobs', job('First', '2027-03-02'))).body.job
+    await dispatch('office', 'PUT', `/jobs/${first.id}`, { timing: null }); await new Promise((r) => setTimeout(r, 1100)); expect((await dispatch('office', 'PUT', `/jobs/${first.id}`, { timing: { date: '2027-03-03', time: 540, minutes: 60 } })).status).toBe(200)
+    const sent = env.CALENDAR_DB.raw.prepare('SELECT event_type AS t, payload_json AS p FROM calendar_webhook_outbox ORDER BY rowid').all().map((x) => [String(x.t).split('.')[2], JSON.parse(String(x.p)).event.revision]) as Array<[string, number]>
+    expect(sent.map((x) => x[0])).toEqual(['created', 'deleted', 'created']); expect(sent[2][1]).toBeGreaterThanOrEqual(sent[1][1]); expect(revisionOf(first.id)).toBe(sent[2][1])
+  })
+  it('a CRM message left half sent is taken over after 15 minutes, not before', async () => {
+    const first = (await dispatch('office', 'POST', '/jobs', job('First', '2027-03-02'))).body.job; const got: string[] = []
+    const on = { ...env, CRM_HOST: 'crm.wcpr.pro', CRM_WEBHOOK_URL: 'https://crm.wcpr.pro/api/integrations/calendar/webhook', CRM_SERVICE: { fetch: async (r: Request) => { got.push(String(r.headers.get('x-calendar-request-id'))); return new Response(null, { status: 204 }) } } } as unknown as TestEnv
+    const stuck = (minutes: number) => env.CALENDAR_DB.raw.prepare("UPDATE calendar_webhook_outbox SET status='delivering',updated_at=? WHERE event_id=?").run(new Date(Date.now() - minutes * 60_000).toISOString(), first.id)
+    stuck(5); await drainWebhookOutbox(on); expect(got).toHaveLength(0); stuck(16); await drainWebhookOutbox(on); expect(got).toHaveLength(1); expect(count("SELECT COUNT(*) FROM calendar_webhook_outbox WHERE status='delivered'")).toBe(1)
   })
 })
