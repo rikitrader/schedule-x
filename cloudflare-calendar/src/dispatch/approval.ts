@@ -109,6 +109,17 @@ export async function askWorkOrders(env: Env, request: ScheduleRequest): Promise
   return { kind: 'pending', requestId: answer.id, message }
 }
 
+/** Work Orders' day rule for a repair. `reason`: a written reason (an emergency) would let it wait for an owner. */
+export type RepairDays = { ok: true; repairsPerDay: number } | { ok: false; message: string; reason?: boolean }
+/** null = no answer (or a Work Orders without the rule): the board keeps its own, stricter behaviour of one job a day and a reason for a Saturday. */
+export async function repairDays(env: Env, ask: { acculynxId: string | null; crew: string; date: string; days: number; reason: string | null; from: string | null }): Promise<RepairDays | null> {
+  try {
+    const answer = await env.WORKORDERS?.repairDays?.(ask)
+    if (answer?.ok === true && Number.isInteger(answer.repairsPerDay) && answer.repairsPerDay > 0) return answer
+    return answer?.ok === false && typeof answer.message === 'string' ? { ok: false, message: answer.message.slice(0, 300), reason: answer.reason === true } : null
+  } catch (caught) { console.error('repair_days_failed', String(caught).slice(0, 200)); return null }
+}
+
 export type LogEntry = { source: string; sourceRef?: string | null; kind?: string | null; eventId?: string | null; requester: string; original?: unknown; proposed?: unknown; reason?: string | null; result: string; requestId?: string | null; message?: string | null }
 export function logStatement(env: Env, entry: LogEntry, now: string, when: { sql: string; values: unknown[] } = { sql: '1=1', values: [] }) {
   return env.CALENDAR_DB.prepare(`INSERT INTO schedule_write_log (id,created_at,source,source_ref,kind,event_id,requester,original_json,proposed_json,reason,result,request_id,message) SELECT ?,?,?,?,?,?,?,?,?,?,?,?,? WHERE ${when.sql}`)

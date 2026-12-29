@@ -467,7 +467,7 @@ async function listDifferences(env: Env, appointments: Map<string, Appointment>,
 }
 
 export type SyncNote = { date: string; title: string; departmentKey: string; message: string; /** A sentence about the sync itself, not about one job. An empty department is for everybody. */ status?: true }
-const syncNote = (message: string, departmentKey = ''): SyncNote => ({ date: '', title: '', departmentKey, message, status: true })
+export const syncNote = (message: string, departmentKey = ''): SyncNote => ({ date: '', title: '', departmentKey, message, status: true })
 /** What the board says about the sync: it stopped, a calendar nobody placed, and the production entries the last good run could not
  *  put on the board or send for approval, so nobody has to notice they are missing. */
 export async function missedByLastSync(env: Env): Promise<SyncNote[]> {

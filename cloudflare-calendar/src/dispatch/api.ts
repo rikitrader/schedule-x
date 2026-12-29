@@ -1,11 +1,11 @@
 /// <reference types="@cloudflare/workers-types" />
 import { Temporal } from 'temporal-polyfill'
-import { missedByLastSync, syncStatus } from '../acculynx-sync'
+import { missedByLastSync, syncStatus, syncNote } from '../acculynx-sync'
 import { roleAtLeast, type Principal } from '../auth'
 import { audit, requestedDepartment, type EventDeps } from '../departments'
 import { brandName, employeeWorkspace, timezone, type Env } from '../tenant'
 import { ClientError, error, json } from '../util'
-import { approvalOn, clearForCanceled, crLabel, fnv, gate, isProduction, logStatement, openProposals, productionCrew, scheduleOf, type GateSource, type Schedule } from './approval'
+import { approvalOn, clearForCanceled, crLabel, fnv, gate, isProduction, logStatement, openProposals, productionCrew, repairDays, scheduleOf, type GateSource, type Schedule } from './approval'
 import { draftFromMessage } from './intake'
 import { ACCULYNX_JOB_ID, checkMaterial, needsMaterialCheck, type MaterialCheck } from './material'
 import { CLOSEOUT, SERVICES, STATUSES, assigneeKey, cleanAssignee, clock, guessService, nameKey, nextOpening, redactMoney, shortDate, streetKey, type Busy, type Closeout, type Job, type Opening, type Service, type Status } from './rules'
@@ -266,8 +266,13 @@ async function save(request: Request, env: Env, ctx: ExecutionContext, principal
     // A new date (or a restored job) on a weekend or federal holiday needs a reason; so does the material for an install or repair.
     const dated = timing && status !== 'Canceled' && (slot !== null || before?.status === 'Canceled' || !row) ? timing.date : null
     const off = dated ? Array.from({ length: timing!.days }, (_, i) => addDaysIso(dated, i)).find((date) => offDayReason(date)) : undefined; const offDay = off ? offDayReason(off) : null
-    if (offDay && !input.offDay) return json({ error: `${shortDate(off!)} is ${/^(Satur|Sun)day$/u.test(offDay) ? 'a ' : ''}${offDay}. ${timing!.days > 1 ? 'If the crew is off that day, end this entry before it and add a second one after it. If they work it, say why.' : 'Pick a working day, or give a reason to work that day.'}`, offDay }, 409)
-    if (offDay) gates.push(`Off-day override (${offDay}): ${input.offDay}`)
+    // A repair's days are Work Orders' rule. Its answer takes the place of the weekend question; no answer = the question is asked as for any job.
+    const on = dated ? { date: dated, days: timing!.days } : !timing && row && status !== 'Canceled' && assigneeKey(assignee) !== assigneeKey(before!.assignee) ? scheduleOf(before!) : null // a new crew is a new day for that crew
+    const repair = gated && on && afterService(job) === 'Repair' ? await repairDays(env, { acculynxId: job.acculynxJobId ?? null, crew: assignee, date: on.date, days: on.days, reason: input.offDay ?? null, from: before && !before.request && before.status !== 'Canceled' ? before.date : null }) : null
+    if (repair?.ok === false) return json({ error: repair.message, ...(repair.reason ? { offDay: 'not a repair day' } : {}) }, 409)
+    const share = repair ? store.shareOf(env, repair.repairsPerDay, 'Repair', job.acculynxJobId, Array.from({ length: on!.days }, (_, i) => addDaysIso(on!.date, i))) : undefined
+    if (!repair && offDay && !input.offDay) return json({ error: `${shortDate(off!)} is ${/^(Satur|Sun)day$/u.test(offDay) ? 'a ' : ''}${offDay}. ${timing!.days > 1 ? 'If the crew is off that day, end this entry before it and add a second one after it. If they work it, say why.' : 'Pick a working day, or give a reason to work that day.'}`, offDay }, 409)
+    if (repair ? input.offDay : offDay) gates.push(`Off-day override (${offDay ?? 'not a repair day'}): ${input.offDay}`)
     const material: MaterialCheck | null = dated && job.acculynxJobId && needsMaterialCheck(job.service) ? await checkMaterial(env, job.acculynxJobId, dated, before?.assignee && job.assignee && job.assignee !== before.assignee ? undefined : { from: before?.date ?? null, ...(before?.date ? { fromDays: scheduleOf(before).days } : {}), ...(timing!.days > 1 ? { days: timing!.days } : {}), crew: job.assignee || before?.assignee || null }) : null
     if (material?.state === 'blocked') return json({ error: material.note, reasons: material.reasons, earliest: material.earliest }, 409)
     if (material) { job.materialCheck = material.state; gates.push(material.note) }
@@ -275,7 +280,7 @@ async function save(request: Request, env: Env, ctx: ExecutionContext, principal
     const held = slot ?? (row ? { startTs: row.start_ts, endTs: row.end_ts, allDay: row.is_all_day === 1 } : null)
     // Old back-to-back bookings stay editable: only a new time, a new person or a restored job has to find room.
     const needsRoom = status !== 'Canceled' && (slot !== null || assignee !== before?.assignee || before?.status === 'Canceled')
-    const free = store.both(store.slotFree(env, jobId, assignee, needsRoom ? held : null), waiting ? store.requestUnchanged(env, waiting) : store.ALWAYS)
+    const free = store.both(store.slotFree(env, jobId, assignee, needsRoom ? held : null, share), waiting ? store.requestUnchanged(env, waiting) : store.ALWAYS)
     if (gated) {
       const kind = status === 'Canceled' ? (row && before!.status !== 'Canceled' ? 'cancel' : null) : !row || before!.status === 'Canceled' ? 'book' : 'move'
       // Any change that touches the schedule or what makes the job production (crew, service, department, AccuLynx link),
@@ -284,15 +289,15 @@ async function save(request: Request, env: Env, ctx: ExecutionContext, principal
         || (job.acculynxJobId ?? null) !== (before!.acculynxJobId ?? null) || wasProduction !== isNowProduction)
       if (kind === 'cancel' || kind === 'book' || moves) {
         // A crew clash is answered now; Work Orders only sees changes that could be applied.
-        if (kind !== 'cancel' && needsRoom && held && assignee) { const clash = await store.clashMessage(env, jobId, assignee, held, (key) => roleAtLeast(principal.roles.get(key), 'operator')); if (clash) return error(clash, 409) }
+        if (kind !== 'cancel' && needsRoom && held && assignee) { const clash = await store.clashMessage(env, jobId, assignee, held, (key) => roleAtLeast(principal.roles.get(key), 'operator'), share); if (clash) return error(clash, 409) }
         const schedule = timing && kind !== 'cancel' ? { date: timing.date, days: timing.days, time: timing.time, minutes: timing.minutes } : scheduleOf(before!)
-        const answer = await hold(env, principal, { kind: kind!, before, job, schedule, source: input.source, reason: input.reason, eventId: row?.id ?? null, gates, offDay: offDay ? input.offDay ?? null : null }, now); if (answer) return answer; logged = kind === 'cancel'
+        const answer = await hold(env, principal, { kind: kind!, before, job, schedule, source: input.source, reason: input.reason, eventId: row?.id ?? null, gates, offDay: offDay || repair ? input.offDay ?? null : null }, now); if (answer) return answer; logged = kind === 'cancel'
       }
     }
     if (ask) return error('It is already on the calendar for that day and time, so there is nothing to change.', 409)
     ok = row ? await store.updateEvent(env, row, job, slot, free, now) : await store.createEvent(env, job, slot!, free, now)
     if (!ok && logged) ok = await onLatest(env, jobId, (latest) => store.updateEvent(env, latest, onTop(latest), slot, free, now))
-    if (!ok && needsRoom && held && assignee) { const clash = await store.clashMessage(env, jobId, assignee, held, (key) => roleAtLeast(principal.roles.get(key), 'operator')); if (clash) return error(clash, 409) }
+    if (!ok && needsRoom && held && assignee) { const clash = await store.clashMessage(env, jobId, assignee, held, (key) => roleAtLeast(principal.roles.get(key), 'operator'), share); if (clash) return error(clash, 409) }
   }
   if (!ok) return changed()
   if (row && status === 'Canceled' && before!.status !== 'Canceled') await clearForCanceled(env, jobId, now)
@@ -345,8 +350,19 @@ async function board(url: URL, env: Env, principal: Principal) {
   const shown = forViewer(principal)
   // Proposals waiting in Work Orders: a badge on the live job, and a dashed "proposed" card where it would go.
   const { pending, withPending } = await proposalsFor(env, principal)
-  const missing = approvalOn(env) ? (await missedByLastSync(env)).filter((entry) => !entry.departmentKey || principal.roles.has(entry.departmentKey)).map((entry) => (principal.roles.get(entry.departmentKey) === 'viewer' ? { ...entry, title: redactMoney(entry.title) } : entry)) : []
+  const missing = approvalOn(env) ? [...await missedByLastSync(env), ...await crewDifferences(env)].filter((entry) => !entry.departmentKey || principal.roles.has(entry.departmentKey)).map((entry) => (principal.roles.get(entry.departmentKey) === 'viewer' ? { ...entry, title: redactMoney(entry.title) } : entry)) : []
   return json({ jobs: rows.map((row) => withPending(shown(store.jobFromRow(row, tz)))), requests: requests.map((job) => withPending(shown(job))), crews, ...(approvalOn(env) ? { pending, missing } : {}) })
+}
+
+/** Days where this calendar and the Crew app do not show the same jobs, as Work Orders last compared them. Nothing is moved from here. */
+async function crewDifferences(env: Env) {
+  try {
+    const found = await env.WORKORDERS?.crewDifferences?.(); if (!found || !Array.isArray(found.days)) return []
+    const old = found.checkedAt !== null && Date.now() - found.checkedAt > 2 * 3_600_000
+    const lines = found.days.slice(0, 12).map((day) => `${shortDate(day.date)}: ${String(day.text).slice(0, 200)}`)
+    return [...(lines.length ? [syncNote(`This calendar and the Crew app do not match: ${lines.join('; ')}${found.days.length > lines.length ? `; and ${found.days.length - lines.length} more` : ''}. The office has a task to correct it.`, 'operations')] : []),
+      ...(old ? [syncNote('This calendar and the Crew app were not compared in the last two hours, so a difference may not show here.', 'operations')] : [])]
+  } catch (caught) { console.error('crew_differences_failed', String(caught).slice(0, 200)); return [] }
 }
 
 async function proposalsFor(env: Env, principal: Principal) {
