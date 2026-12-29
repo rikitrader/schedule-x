@@ -121,8 +121,13 @@ export function jobDialog(ctx: DialogContext, job: Job | null, prefill: Prefill 
   field('lastDate').addEventListener('change', several); several()
   field('service').addEventListener('change', () => { root.querySelector<HTMLElement>('#job-number')!.hidden = !NEEDS_JOB.includes(field('service').value) })
   form.onsubmit = (event) => { event.preventDefault(); void submit() }
-  on('#next-step', async () => { const result = await send('PUT', `/jobs/${encodeURIComponent(job!.id)}`, { status: next!.to }, `${job!.title}: ${next!.to}`); if (result?.job) { ctx.onSaved(result.job); jobDialog(ctx, result.job) } })
-  root.querySelectorAll<HTMLInputElement>('[data-closeout]').forEach((box) => { box.onchange = async () => { const result = await send('PUT', `/jobs/${encodeURIComponent(job!.id)}`, { closeout: { [box.dataset.closeout!]: box.checked } }, 'Closeout updated.'); if (result) ctx.onSaved(result.job); else box.checked = !box.checked } })
+  // Closeout ticks save by themselves; everything else typed here waits for Save.
+  const typed = () => JSON.stringify([...root.querySelectorAll<HTMLInputElement>('input:not([data-closeout]),select,textarea')].map((input) => (input.type === 'checkbox' ? input.checked : input.value))); const opened = typed()
+  on('#next-step', async () => {
+    if (prefill.date !== undefined || typed() !== opened) return panelError('Save your changes first. This button saves only the status.')
+    const result = await send('PUT', `/jobs/${encodeURIComponent(job!.id)}`, { status: next!.to, ...(version ? { baseVersion: version } : {}) }, `${job!.title}: ${next!.to}`); if (result?.job) { ctx.onSaved(result.job); jobDialog(ctx, result.job) }
+  })
+  root.querySelectorAll<HTMLInputElement>('[data-closeout]').forEach((box) => { box.onchange = async () => { const result = await send('PUT', `/jobs/${encodeURIComponent(job!.id)}`, { closeout: { [box.dataset.closeout!]: box.checked }, ...(version ? { baseVersion: version } : {}) }, 'Closeout updated.'); if (result) ctx.onSaved(result.job); else box.checked = !box.checked } })
   on('#find-opening', async () => {
     const who = field('assignee').value; if (!who) return panelError('Pick who is going first.')
     const length = Number(field('minutes').value) || 60; panelError('')

@@ -98,6 +98,29 @@ describe('one date per job', () => {
     w.set(visit('a', 19), visit('b', 19), visit('c', 17)); await w.sync('2026-12-28T20:00:00Z'); expect([start('a'), start('b')]).toEqual(['09', '09']) // both taken for edited
     db.exec(repair); db.exec(repair); await w.sync('2026-12-29T02:00:00Z'); expect([start('a'), start('b'), start('c')]).toEqual(['11', '09', '09'])
   })
+  it('the crew app down: an old crew visit gone from AccuLynx waits instead of being removed without asking', async () => {
+    const w = world(); w.set(at('2027-01-12', { id: 'v', eventType: 'Appointment', title: 'Install shingles', jobId: null })); (w.on as any).SCHEDULE_APPROVAL = 'off'; await w.sync('2026-12-28T14:00:00Z'); (w.on as any).SCHEDULE_APPROVAL = 'on'
+    const crew = (w.on as any).CREW; (w.on as any).CREW = { catalog: async () => { throw new Error('down') } }; w.set(at('2027-02-20', { id: 'o', eventType: 'Appointment', title: 'Inspection' })); await w.sync('2026-12-28T20:00:00Z')
+    expect(w.board()).toContain('2027-01-12 Scheduled'); expect(w.asked).toHaveLength(0); expect(await w.banner()).toContain('the Crew app did not answer')
+    ;(w.on as any).CREW = crew; await w.sync('2026-12-29T02:00:00Z'); expect(w.asked.map((q: any) => q.kind)).toEqual(['cancel']); expect(w.board()).not.toContain('2027-01-12 Scheduled')
+  })
+  it('an entry already here whose AccuLynx time breaks stays as it is; the others follow', async () => {
+    const w = world(); const v = (d: string, id: string, extra = {}) => at(d, { id, eventType: 'Appointment', title: 'Inspection', ...extra }); w.set(v('2027-01-11', 'x'), v('2027-01-12', 'y')); await w.sync('2026-12-28T14:00:00Z')
+    w.set(v('2027-01-11', 'x', { end: null }), v('2027-01-15', 'y')); expect(await w.sync('2026-12-28T20:00:00Z')).toMatchObject({ ok: true }); expect(w.board()).toEqual(['2027-01-11 Scheduled', '2027-01-15 Scheduled']); expect(await w.banner()).toContain('no usable start or end time')
+  })
+  it('removals Work Orders refuses every time do not keep a new date or a third removal from being asked', async () => {
+    const w = world(); const days = ['2027-01-11', '2027-01-12', '2027-01-13']; w.set(...days.map((d) => at(d, { id: d, title: `Job ${d}` }))); await w.sync('2026-12-28T14:00:00Z'); w.later('2026-12-28T14:10:00Z'); await catchUp(w.on, outbox)
+    for (const [i, d] of days.entries()) await w.approve(`CR-T${i + 1}`, d); await w.sync('2026-12-28T15:00:00Z'); expect(w.board()).toHaveLength(3); w.asked.length = 0
+    ;(w.on as any).WORKORDERS.requestSchedule = async (q: any) => { w.asked.push(q); return { id: null, status: 'refused', keep: true, message: 'nothing changed here' } }
+    w.set(at('2027-01-20', { id: 'new', title: 'Job new' })); await w.sync('2026-12-28T20:00:00Z'); let ran = 0
+    for (let m = 5; m <= 120; m += 5) { w.later(new Date(Date.parse('2026-12-28T20:00:00Z') + m * 60_000).toISOString()); if (!(await catchUp(w.on, outbox) as any).skipped) ran += 1 }
+    expect(new Set(w.asked.map((q: any) => `${q.kind} ${q.date}`)).size).toBe(4); expect(ran).toBeLessThanOrEqual(2); expect(w.board()).toHaveLength(3)
+  })
+  it('the warning about an empty AccuLynx calendar goes away once its entries are canceled here', async () => {
+    const w = world(); const v = (d: string, id: string) => at(d, { id, eventType: 'Appointment', title: `Inspection ${id}` }); w.set(...Array.from({ length: 8 }, (_, i) => v(`2027-01-${11 + i}`, `v${i}`))); await w.sync('2026-12-28T14:00:00Z'); w.set(); await w.sync('2026-12-28T20:00:00Z'); expect(await w.banner()).toContain('all at once')
+    for (const r of w.on.CALENDAR_DB.raw.prepare('SELECT id FROM calendar_events').all()) expect((await dispatch('office', 'PUT', `/jobs/${r.id}`, { status: 'Canceled', reason: 'off' }, w.on)).status).toBe(200)
+    w.set(v('2027-02-01', 'n1'), v('2027-02-02', 'n2')); await w.sync('2026-12-29T02:00:00Z'); expect(await w.banner()).not.toContain('all at once'); w.set(v('2027-02-01', 'n1')); await w.sync('2026-12-29T14:00:00Z'); expect(w.board()).not.toContain('2027-02-02 Scheduled')
+  })
   it('an entry that always fails is asked again less and less often', async () => {
     const w = world(); w.set(at('2027-01-11', { id: 'n1', title: 'Job 11' })); w.breaks.add('2027-01-11'); await w.sync('2026-12-28T14:00:00Z'); let runs = 0
     for (let m = 3; m <= 600; m += 5) { w.later(new Date(Date.parse('2026-12-28T14:00:00Z') + m * 60_000).toISOString()); if (!('skipped' in await catchUp(w.on, outbox))) runs++ }

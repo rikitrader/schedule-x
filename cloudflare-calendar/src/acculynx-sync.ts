@@ -129,9 +129,10 @@ export async function planChanges(appointments: Map<string, Appointment>, mappin
     }
   }
   // One calendar that suddenly comes back (nearly) empty is an AccuLynx hiccup, not a cleared schedule: nothing of it is removed.
-  const all = mapping.filter((row) => inWindows(row.start_date, windows)); const missing = all.filter((row) => !appointments.has(row.appointment_id))
-  const count = (rows: MappingRow[]) => rows.reduce((n, row) => n.set(calendarOf(row), (n.get(calendarOf(row)) ?? 0) + 1), new Map<string, number>()); const had = count(all)
-  const silent = new Map([...count(missing)].filter(([name, n]) => name && n > 5 && n > had.get(name)! / 2))
+  // An entry canceled here is settled: it does not count, or the warning would never go away.
+  const all = mapping.filter((row) => inWindows(row.start_date, windows)); const live = (rows: MappingRow[]) => rows.filter((row) => row.own_status !== 'Canceled'); const missing = all.filter((row) => !appointments.has(row.appointment_id))
+  const count = (rows: MappingRow[]) => rows.reduce((n, row) => n.set(calendarOf(row), (n.get(calendarOf(row)) ?? 0) + 1), new Map<string, number>()); const had = count(live(all))
+  const silent = new Map([...count(live(missing))].filter(([name, n]) => name && n > 5 && n > had.get(name)! / 2))
   const gone = missing.filter((row) => !silent.has(calendarOf(row)))
   for (const row of gone) if (editedSinceSync(row)) conflicts.push({ kind: 'delete', appointmentId: row.appointment_id, eventId: row.event_id, row })
   return { creates, updates, deletes: gone.filter((row) => !editedSinceSync(row)), conflicts, fingerprints, jobIds, listed: new Set<string>(), silent, unreadable }
@@ -307,7 +308,7 @@ export async function holdProduction(env: Env, plan: Plan, deletesBlocked: boole
     const prior = await known(ref)
     // A refusal is asked again too: the job may reach Work Orders later, or the entry gets a working day or a crew.
     if (prior && prior.status !== 'failed' && prior.status !== 'refused') { if (prior.status !== 'applied') tally.held += 1; return prior.status === 'applied' } // applied before but planned again = the write did not land
-    if (calls >= MAX_REQUESTS_PER_RUN) { if (prior?.status !== 'refused') tally.waitingTurn += 1; await defer(ref, kind, eventId, schedule, e, prior?.status === 'refused' ? 'Work Orders refused it before. Asked again at a later sync.' : kind === 'cancel' ? 'Gone from AccuLynx. Being taken off here, a few minutes.' : 'Waiting its turn to be sent for approval, a few minutes.'); return false }
+    if (calls >= MAX_REQUESTS_PER_RUN) { if (!prior) tally.waitingTurn += 1; else if (prior.status === 'failed') tally.requestFailures += 1; await defer(ref, kind, eventId, schedule, e, prior?.status === 'refused' ? 'Work Orders refused it before. Asked again at a later sync.' : kind === 'cancel' ? 'Gone from AccuLynx. Being taken off here, a few minutes.' : 'Waiting its turn to be sent for approval, a few minutes.'); return false }
     calls += 1
     const crew = crewOf(e.description); const service = serviceFor(e, own)
     const outcome = await gate(env, {
@@ -328,14 +329,15 @@ export async function holdProduction(env: Env, plan: Plan, deletesBlocked: boole
     env.CALENDAR_DB.prepare("UPDATE pending_changes SET status='cleared',cleared_reason='superseded',cleared_at=? WHERE request_id=? AND status='waiting'").bind(now, row.request_id ?? ''),
     logStatement(env, { source: 'acculynx', sourceRef: row.source_ref, eventId: row.event_id, requester: 'AccuLynx sync', result: 'cleared', requestId: row.request_id, message: 'superseded' }, now),
   ]))
-  // Cancels first.
-  const deletes: Plan['deletes'] = []
+  const deletes: Plan['deletes'] = []; const cancels: Plan['deletes'] = []
   if (!deletesBlocked) for (const d of plan.deletes) {
     const old = { departmentKey: d.department_key ?? 'general', title: d.title ?? '', description: d.description ?? '' }
-    const held = d.revision !== null && d.own_status !== 'Canceled' && lastDay(d, tz) >= today && production(old, d.own_service ?? null, d.own_acculynx_job_id ?? null)
-    if (!held || !d.start_at || !d.end_at) { deletes.push(d); continue }
-    // A cancel is never held: Work Orders logs it and the delete goes ahead.
-    const schedule = spanSchedule(d.start_at, d.end_at, tz)
+    const ahead = d.revision !== null && d.own_status !== 'Canceled' && lastDay(d, tz) >= today
+    if (ahead && d.start_at && d.end_at && unsure(old, d.own_service ?? null)) { await defer(`acculynx:${d.appointment_id}:delete:${d.revision}`, 'cancel', d.event_id, spanSchedule(d.start_at, d.end_at, tz), old, 'Gone from AccuLynx, but the Crew app did not answer. Trying again at the next sync.'); continue }
+    if (!ahead || !d.start_at || !d.end_at || !production(old, d.own_service ?? null, d.own_acculynx_job_id ?? null)) deletes.push(d); else cancels.push(d)
+  }
+  async function cancel(d: Plan['deletes'][number]) {
+    const old = { departmentKey: d.department_key ?? 'general', title: d.title ?? '', description: d.description ?? '' }; const schedule = spanSchedule(d.start_at!, d.end_at!, tz)
     if (await ask(`acculynx:${d.appointment_id}:delete:${d.revision}`, d.appointment_id, `delete:${d.revision}`, d.event_id, true, 'cancel', schedule, schedule, old, null, d.own_acculynx_job_id ?? null, d.own_service ?? null)) {
       deletes.push(d)
       // If AccuLynx puts the entry back, its versions are new questions: this cancel withdrew them, nobody said no.
@@ -364,12 +366,15 @@ export async function holdProduction(env: Env, plan: Plan, deletesBlocked: boole
     env.CALENDAR_DB.prepare("UPDATE pending_changes SET status='cleared',cleared_reason='superseded',cleared_at=? WHERE status='waiting' AND request_id IN (SELECT request_id FROM acculynx_requests WHERE appointment_id=? AND status='waiting')").bind(now, c.appointmentId),
     env.CALENDAR_DB.prepare("UPDATE acculynx_requests SET status='cleared',updated_at=? WHERE status='waiting' AND appointment_id=?").bind(now, c.appointmentId),
   ])
-  // Moves and new entries in one line: never tried first, then the refused and unanswered ones, longest ago first; the nearest day first.
+  // Everything to ask in one line: never tried first (cancels before the rest, they free the crew), then the refused and unanswered
+  // ones, longest ago first; the nearest day first. So a question refused every time cannot keep a new one from being asked.
   const turn = (x: { appointmentId: string; fingerprint: string }) => refused.get(`${x.appointmentId}:${x.fingerprint}`) ?? ''
-  const line = [...plan.updates.map((u) => ({ turn: turn(u), day: u.event.start, u, c: null })), ...plan.creates.map((c) => ({ turn: turn(c), day: c.event.start, u: null, c }))].sort((a, b) => (a.turn < b.turn ? -1 : a.turn > b.turn ? 1 : a.day.localeCompare(b.day)))
+  const line = [...cancels.map((d) => ({ turn: turn({ appointmentId: d.appointment_id, fingerprint: `delete:${d.revision}` }), day: d.start_at!, d, u: null, c: null })), ...plan.updates.map((u) => ({ turn: turn(u), day: u.event.start, d: null, u, c: null })), ...plan.creates.map((c) => ({ turn: turn(c), day: c.event.start, d: null, u: null, c }))]
+    .sort((a, b) => (a.turn < b.turn ? -1 : a.turn > b.turn ? 1 : Number(!a.d) - Number(!b.d) || a.day.localeCompare(b.day)))
   const updates: Plan['updates'] = []; const creates: Plan['creates'] = []
-  for (const { u, c } of line) {
-    if (u) {
+  for (const { d, u, c } of line) {
+    if (d) await cancel(d)
+    else if (u) {
       const old = { departmentKey: u.row.department_key ?? 'general', title: u.row.title ?? '', description: u.row.description ?? '' }; const own = u.row.own_service ?? null
       const ref = `acculynx:${u.appointmentId}:${u.fingerprint}`; const to = spanSchedule(u.event.start, u.event.end, tz); const future = lastDateOf(to) >= today || lastDay(u.row, tz) >= today
       if (future && unsure(u.event, own)) { await defer(ref, 'move', u.eventId, to, u.event, 'The Crew app did not answer. Trying again at the next sync.'); continue }
@@ -378,7 +383,7 @@ export async function holdProduction(env: Env, plan: Plan, deletesBlocked: boole
       if (!future || !crewWork) { updates.push(u); continue }
       const off = u.row.own_status === 'Canceled'; const original = !off && u.row.start_at && u.row.end_at ? spanSchedule(u.row.start_at, u.row.end_at, tz) : null
       if (await ask(ref, u.appointmentId, u.fingerprint, u.eventId, true, off ? 'book' : 'move', to, original, u.event, u.event, u.row.own_acculynx_job_id ?? plan.jobIds.get(u.appointmentId) ?? null, own)) updates.push(u)
-    } else {
+    } else if (c) {
       const ref = `acculynx:${c.appointmentId}:${c.fingerprint}`; const schedule = spanSchedule(c.event.start, c.event.end, tz); const future = lastDateOf(schedule) >= today
       if (!future && unanswered.has(`${c.appointmentId}:${c.fingerprint}`) && production(c.event)) continue
       if (!future || !(production(c.event) || unsure(c.event))) { creates.push(c); continue }
@@ -417,6 +422,7 @@ async function listDifferences(env: Env, appointments: Map<string, Appointment>,
       if (off || deletesBlocked || !editedSinceSync(row) || lastDateOf(here) < today || !plan.conflicts.some((c) => c.appointmentId === row.appointment_id)) continue
       plan.listed.add(row.appointment_id); lines.push({ date: here.date, title, departmentKey, message: `AccuLynx no longer has it, this calendar says ${text(here)}. Cancel it here if it is off.` }); continue
     }
+    if (plan.unreadable.includes(a)) continue // listed below
     const e = toEvent(a, tz, departmentMap(env)); const there = spanSchedule(e.start, e.end, tz)
     if (off || sameDays(there, here) || (lastDateOf(there) < today && lastDateOf(here) < today)) continue
     lines.push({ date: here.date, title, departmentKey, message: `AccuLynx says ${text(there)}, this calendar says ${text(here)}. This calendar's day counts until a change is approved.` })

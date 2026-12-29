@@ -31,4 +31,4 @@ export function openPanel(title: string, html: string, wide = false) {
   if (!modal.open) modal.showModal(); modal.scrollTop = 0; return $('modal-body')
 }
 export const closePanel = () => $<HTMLDialogElement>('modal').close()
-export function panelError(message: string) { const node = $('modal-error'); node.textContent = message; if (message) node.scrollIntoView({ block: 'nearest' }) }
+export function panelError(message: string) { const node = $('modal-error'); node.textContent = message; if (message) node.scrollIntoView({ block: 'center' }) } // 'nearest' left it behind the fixed title

@@ -24,7 +24,19 @@ function fill(id: string, all: string, values: Array<[string, string]>) {
   select.innerHTML = `<option value="">${all}</option>${values.map(([value, label]) => `<option value="${esc(value)}">${esc(label)}</option>`).join('')}`; if (values.some(([value]) => value === before)) select.value = before
 }
 
+/** The dates the jobs in memory belong to. Until those of the dates on screen are here, the board says so: an empty day looks like a free one. */
+let loadedView = ''; let failed = ''
+const viewKey = () => { const view = period(mode, day); return `${view.from}:${view.to}` }
+function boardNote(message: string, retry?: () => void) {
+  const board = $('board'); board.className = 'grid'; board.innerHTML = `<p class="board-note" role="status">${esc(message)}</p>`; $('stats').textContent = ''; $('legend').innerHTML = ''
+  if (retry) { const button = document.createElement('button'); button.type = 'button'; button.textContent = 'Try again'; button.onclick = retry; board.firstElementChild!.insertAdjacentElement('beforeend', button) }
+}
+
 function render() {
+  if (loadedView !== viewKey()) {
+    $('period').textContent = period(mode, day).title; document.querySelectorAll<HTMLButtonElement>('[data-mode]').forEach((button) => button.setAttribute('aria-pressed', String(button.dataset.mode === mode)))
+    return failed ? boardNote(`These dates could not be loaded: ${failed}`, () => { failed = ''; render(); void load() }) : boardNote('Loading…')
+  }
   const view = period(mode, day); const filters = { text: $<HTMLInputElement>('find').value, service: $<HTMLSelectElement>('service').value, crew: $<HTMLSelectElement>('crew').value, department: $<HTMLSelectElement>('department').value }
   const matching = applyFilters(jobs, filters); const last = addDays(view.from, view.days - 1); const visible = matching.filter((job) => job.date <= last && job.lastDate >= view.from)
   const saturday = addDays(view.from, 5); const weekend = mode === 'Week' ? matching.filter((job) => onDay(job, saturday) || onDay(job, addDays(saturday, 1))).length : 0
@@ -45,10 +57,11 @@ async function load() {
   try {
     const data = await api<{ jobs: Job[]; requests: Job[]; crews: string[]; pending?: PendingView[]; missing?: Array<{ date: string; title: string; message: string }> }>(`/api/dispatch/board?from=${view.from}&to=${view.to}`)
     if (turn !== loading) return // a newer view was asked for while this one was on its way
+    loadedView = `${view.from}:${view.to}`; failed = ''
     ;({ jobs, requests, crews } = data); pending = data.pending ?? []; fill('crew', 'All crews', [...crews.map((name): [string, string] => [name, name]), [UNASSIGNED, 'Unassigned']]); notice(missingText(data.missing ?? [])); render()
-  } catch (caught) { if (turn === loading) notice((caught as Error).message, caught instanceof ApiError && caught.status === 401) }
+  } catch (caught) { if (turn !== loading) return; failed = (caught as Error).message; render(); notice((caught as Error).message, caught instanceof ApiError && caught.status === 401) }
 }
-function go(nextDay: string, nextMode = mode) { day = nextDay; mode = nextMode; render(); void load() }
+function go(nextDay: string, nextMode = mode) { day = nextDay; mode = nextMode; failed = ''; render(); void load() }
 
 function open(job: Job | null, prefill?: Prefill) { jobDialog(ctx(), job, prefill) }
 async function onSaved(saved: Job | null, openJob?: string) {
@@ -82,7 +95,7 @@ function bind() {
 
 async function start() {
   try { session = await api<Session>('/api/auth/session') }
-  catch (caught) { $('stats').textContent = ''; return notice((caught as Error).message, caught instanceof ApiError && caught.status === 401) }
+  catch (caught) { boardNote('The calendar could not be loaded.', () => location.reload()); return notice((caught as Error).message, caught instanceof ApiError && caught.status === 401) }
   fill('service', 'All services', SERVICES.map((name) => [name, name])); fill('department', 'All departments', session.departments.map((d) => [d.key, d.name])); $('department-filter').hidden = session.departments.length < 2
   $<HTMLAnchorElement>('hub-link').href = session.hubUrl; $('admin-link').hidden = !session.user.admin && !session.departments.some((d) => d.role === 'manager'); $('new-job').hidden = !canAdd()
   bind(); render(); await load()
