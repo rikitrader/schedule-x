@@ -163,17 +163,19 @@ async function hold(env: Env, principal: Principal, h: HoldInput, now: string): 
 /** An email to calendar@ (Work Orders checked the sender and found the job and the crew): the same save as the board's form. */
 export type EmailAsk = { eventId: string | null; by: { email: string; name: string }; acculynxId: string; title: string; location: string; service: string; assignee: string; notes: string; reason: string; date: string; lastDate: string; time: number | null; minutes: number }
 export type EmailAnswer = { requestId: string; label: string } | { error: string }
+/** What the email adds goes first; what was there stays below it, as far as it fits. */
+const withNote = (kept: string, added: string) => `${added}${kept ? `\n\nBefore: ${kept}` : ''}`.slice(0, 4000)
 /** Always a request, never a write: an inspection waits for approval here too, because an email has no signed-in person. */
 export async function askFromEmail(env: Env, ctx: ExecutionContext, deps: EventDeps, a: EmailAsk): Promise<EmailAnswer> {
   if (!approvalOn(env)) return { error: 'Approvals are off, so an email can\'t ask for a change.' }
-  let department = 'operations' // a move stays in the entry's own department (AccuLynx jobs sit in General)
+  let kept = ''; let department = 'operations' // a move stays in the entry's own department (AccuLynx jobs sit in General)
   if (a.eventId !== null) {
     const row = await store.findScheduled(env, a.eventId)
     if (!row || row.status === 'Canceled' || row.acculynx_job_id !== a.acculynxId) return { error: 'The job changed on the calendar just now. Send the email again.' }
-    department = row.department_key
+    department = row.department_key; kept = store.jobFromRow(row, timezone(env)).notes
   }
   const timing = { date: a.date, lastDate: a.lastDate, time: a.time, minutes: a.minutes }
-  const body = a.eventId !== null ? { timing, reason: a.reason } : { timing, reason: a.reason, title: a.title, location: a.location, service: a.service, assignee: a.assignee, notes: a.notes, acculynxJobId: a.acculynxId, departmentKey: department }
+  const body = a.eventId !== null ? { timing, reason: a.reason, ...(a.notes && !kept.includes(a.notes) ? { notes: withNote(kept, a.notes) } : {}) } : { timing, reason: a.reason, title: a.title, location: a.location, service: a.service, assignee: a.assignee, notes: a.notes, acculynxJobId: a.acculynxId, departmentKey: department }
   const principal: Principal = { kind: 'user', email: a.by.email, name: a.by.name, admin: false, roles: new Map([[department, 'operator']]) }
   const request = new Request('https://calendar.internal/api/dispatch/jobs', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
   let answer: { pending?: { requestId: string; label: string }; error?: string }

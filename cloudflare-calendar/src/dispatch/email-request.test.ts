@@ -42,12 +42,12 @@ describe('an email asks on the board', () => {
   it('an inspection waits too: an email never writes', async () => {
     expect(await rpc().askFromEmail(ask({ service: 'Inspection', assignee: 'Office Person' }))).toMatchObject({ requestId: expect.any(String) }); expect(events()).toEqual([])
   })
-  it('a move keeps the notes, says the old day, and stays in the job\'s own department', async () => {
+  it('a move adds its note above the old one, says the old day, and stays in the job\'s own department', async () => {
     const id = await booked(); env.CALENDAR_DB.raw.prepare("UPDATE calendar_events SET department_key='general' WHERE id=?").run(id)
     expect(await rpc().askFromEmail(ask({ eventId: id, date: '2027-03-03', lastDate: '2027-03-03', time: 540, minutes: 120 }))).toMatchObject({ requestId: expect.any(String) })
     expect(requests[0]).toMatchObject({ kind: 'move', boardEventId: id, original: { date: '2027-03-02', crew: 'Crew A' } }); expect(String((events()[0] as any).start_at)).toContain('2027-03-02')
     await rpc().applyApprovedChange({ requestId: 'CR-000101', boardEventId: id, date: '2027-03-03', days: 1, time: 540, minutes: 120, assignee: 'Crew A', service: 'Installation' })
-    expect(env.CALENDAR_DB.raw.prepare('SELECT department_key FROM calendar_events WHERE id=?').get(id)).toMatchObject({ department_key: 'general' }); expect(JSON.stringify(env.CALENDAR_DB.raw.prepare('SELECT * FROM calendar_events e JOIN dispatch_jobs d ON d.id=e.id').all())).toContain('Old note')
+    expect(env.CALENDAR_DB.raw.prepare('SELECT department_key FROM calendar_events WHERE id=?').get(id)).toMatchObject({ department_key: 'general' }); expect(JSON.stringify(env.CALENDAR_DB.raw.prepare('SELECT * FROM calendar_events e JOIN dispatch_jobs d ON d.id=e.id').all())).toContain('Side gate\\n\\nBefore: Old note')
     expect(String((events()[0] as any).start_at)).toContain('2027-03-03')
   })
 })
