@@ -109,10 +109,10 @@ export async function askWorkOrders(env: Env, request: ScheduleRequest): Promise
   return { kind: 'pending', requestId: answer.id, message }
 }
 
-/** Work Orders' day rule for a repair. `reason`: a written reason (an emergency) would let it wait for an owner. */
+/** Work Orders' day rule for crew work (an installation: only the start date). `reason`: a written reason (an emergency) would let it wait for an owner. */
 export type RepairDays = { ok: true; repairsPerDay: number } | { ok: false; message: string; reason?: boolean }
 /** null = no answer (or a Work Orders without the rule): the board keeps its own, stricter behaviour of one job a day and a reason for a Saturday. */
-export async function repairDays(env: Env, ask: { /** An installation is asked about only to learn the limit. */ service: 'Repair' | 'Installation'; acculynxId: string | null; crew: string; date: string; days: number; reason: string | null; from: string | null }): Promise<RepairDays | null> {
+export async function repairDays(env: Env, ask: { service: 'Repair' | 'Installation'; acculynxId: string | null; crew: string; date: string; days: number; reason: string | null; from: string | null }): Promise<RepairDays | null> {
   try {
     const answer = await env.WORKORDERS?.repairDays?.(ask)
     if (answer?.ok === true && Number.isInteger(answer.repairsPerDay) && answer.repairsPerDay > 0) return answer

@@ -54,6 +54,13 @@ describe('an email asks on the board', () => {
 
 describe('refused, with nothing written', () => {
   const refused = async (o: Partial<EmailAsk>, text: string) => { expect(await rpc().askFromEmail(ask(o))).toEqual({ error: expect.stringContaining(text) }); expect(env.CALENDAR_DB.raw.prepare('SELECT * FROM pending_changes').all()).toEqual([]) }
+  it('crew work called an inspection, new or moved, as on the board; a real inspection goes on', async () => {
+    await booked({ acculynxJobId: 'acx-2' }); await refused({ title: 'Tear-off Lee', service: 'Inspection', date: '2027-03-09', lastDate: '2027-03-09' }, 'sounds like crew work')
+    env.SCHEDULE_APPROVAL = 'off'; const made = await call('POST', '/jobs', { title: 'Tear-off Lee', service: 'Inspection', assignee: 'Crew A', departmentKey: 'operations', acculynxJobId: 'acx-1', timing: { date: '2027-03-10', time: 540, minutes: 60 }, allowDuplicate: true }); env.SCHEDULE_APPROVAL = 'on'
+    await refused({ eventId: made.job.id, date: '2027-03-11', lastDate: '2027-03-11' }, 'sounds like crew work')
+    expect(await rpc().askFromEmail(ask({ title: 'Inspection after tear-off', service: 'Inspection', date: '2027-03-09', lastDate: '2027-03-09' }))).toMatchObject({ requestId: expect.any(String) })
+  })
+  it('a day that needs a reason says where to give it', async () => { await refused({ date: '2027-03-06', lastDate: '2027-03-06' }, "An email can't give that reason: enter it on the calendar.") })
   it('a busy crew, a day off, material missing, Work Orders saying no', async () => {
     await booked({ acculynxJobId: 'acx-2' }); await refused({ time: 540 }, 'Crew A'); await refused({ date: '2027-03-06', lastDate: '2027-03-06' }, 'Saturday')
     ready = { ok: false, needsMaterial: true, reasons: ['No tiles yet.'], earliest: null, exception: null, workOrders: ['WO-1'] }; await refused({ date: '2027-03-09', lastDate: '2027-03-09' }, 'No tiles yet'); ready = READY

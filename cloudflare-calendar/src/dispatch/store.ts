@@ -93,7 +93,7 @@ export async function searchJobs(env: Env, departments: string[], words: string[
 /** What an assignee already has in the days the next opening is looked for in, whatever department it sits in. `beside`: a repair of this
  *  AccuLynx job is looking; another repair without a start time is not in its way (Work Orders counts them). */
 export async function busyTimes(env: Env, assignee: string, now: number, days = SEARCH_DAYS, beside: string | null = null): Promise<Busy[]> {
-  const rows = await env.CALENDAR_DB.prepare(`SELECT start_ts AS start, end_ts AS end FROM dispatch_schedule s WHERE workspace_id=? AND ${ASSIGNEE_SQL}=? AND status<>'Canceled' AND start_at>=? AND start_at<? AND start_ts<? AND end_ts>?${beside ? " AND NOT (s.is_all_day=1 AND s.service='Repair' AND s.acculynx_job_id IS NOT NULL AND s.acculynx_job_id<>?)" : ''}`)
+  const rows = await env.CALENDAR_DB.prepare(`SELECT start_ts AS start, end_ts AS end FROM ${SCHEDULE} s WHERE workspace_id=? AND s.who=? AND status<>'Canceled' AND start_at>=? AND start_at<? AND start_ts<? AND end_ts>?${beside ? " AND NOT (s.is_all_day=1 AND s.service='Repair' AND s.acculynx_job_id IS NOT NULL AND s.acculynx_job_id<>?)" : ''}`)
     .bind(employeeWorkspace(env), assigneeKey(assignee), isoDay(now - LOOKBACK), isoDay(now + (days + 3) * 86400), now + (days + 1) * 86400, now - BUFFER_MINUTES * 60, ...(beside ? [beside] : [])).all<Busy>()
   return rows.results
 }
@@ -147,11 +147,15 @@ export function requestUnchanged(env: Env, row: RequestRow): Condition {
 }
 export const both = (a: Condition, b: Condition): Condition => ({ sql: `(${a.sql}) AND (${b.sql})`, values: [...a.values, ...b.values] })
 export const ALWAYS: Condition = { sql: '1=1', values: [] }
-/** The view's assignee as an assigneeKey(): no accents, trimmed, runs of spaces folded, ASCII lowercase. */
-export const ASSIGNEE_SQL = `lower(replace(replace(replace(trim(${NAME_LETTERS.reduce((sql, [from, to]) => `replace(${sql},'${from}','${to}')`, 's.assignee')}), '    ', ' '), '  ', ' '), '  ', ' '))`
-/** The schedule with the crews of each entry as ",crew a,crew b,": the same split as crewsIn(). In two layers, because D1 refuses an
- *  expression more than 100 levels deep. */
-const WITH_CREWS = `(SELECT k.*, ','||replace(replace(replace(replace(k.who,';',','),'+',','),', ',','),' ,',',')||',' AS crews FROM (SELECT s.*, ${ASSIGNEE_SQL} AS who FROM dispatch_schedule s) k)`
+const swap = (column: string, pairs: Array<[string, string]>) => pairs.reduce((sql, [from, to]) => `replace(${sql},'${from}','${to}')`, column)
+/** The schedule with two more columns: `who`, the assignee as an assigneeKey(), and `crews`, the crews of the entry as ",crew a,crew b," (the
+ *  same split as crewsIn()). In layers of a few replaces each: D1 refuses an expression more than 100 levels deep. */
+const SCHEDULE = (() => {
+  let from = 'dispatch_schedule'; let name = 'assignee'; const layer = (sql: (column: string) => string, as: string) => { from = `(SELECT v.*, ${sql(`v.${name}`)} AS ${as} FROM ${from} v)`; name = as }
+  for (let i = 0; i < NAME_LETTERS.length; i += 6) layer((column) => swap(column, NAME_LETTERS.slice(i, i + 6)), `name${i}`)
+  layer((column) => `lower(${swap(`trim(${column})`, [['    ', ' '], ['  ', ' '], ['  ', ' ']])})`, 'who')
+  layer((column) => `','||${swap(column, [[';', ','], ['+', ','], [', ', ','], [' ,', ',']])}||','`, 'crews'); return from
+})()
 /**
  * More than one repair for a crew on one day (owner rule 2026-12-29). The rule and the limit live in Work Orders; the board only counts,
  * inside the same transaction that writes. Work Orders sends the limit with a repair and with an installation: without it nothing here
@@ -166,7 +170,7 @@ export function shareOf(env: Env, limit: unknown, service: string | null | undef
 /** The days that are taken, for each crew in the entry. For a repair: an installation is on it at any hour, or it already has as many other
  *  repairs as the limit leaves room for. For an installation: a repair is on it at any hour. */
 const fullDays = (env: Env, id: string | string[], assignee: string, share: Share): Condition => {
-  const there = `FROM ${WITH_CREWS} s WHERE s.workspace_id=? AND s.id NOT IN (SELECT value FROM json_each(?)) AND instr(s.crews,','||json_extract(c.value,'$[0]')||',')>0 AND s.status<>'Canceled' AND s.start_at>=? AND s.start_ts<json_extract(y.value,'$[1]') AND s.end_ts>json_extract(y.value,'$[0]')`
+  const there = `FROM ${SCHEDULE} s WHERE s.workspace_id=? AND s.id NOT IN (SELECT value FROM json_each(?)) AND instr(s.crews,','||json_extract(c.value,'$[0]')||',')>0 AND s.status<>'Canceled' AND s.start_at>=? AND s.start_ts<json_extract(y.value,'$[1]') AND s.end_ts>json_extract(y.value,'$[0]')`
   const values = [employeeWorkspace(env), JSON.stringify([id].flat()), isoDay(share.days[0][0] - LOOKBACK)]
   const from = `SELECT json_extract(y.value,'$[0]') AS day, json_extract(c.value,'$[1]') AS crew FROM json_each(?) y, json_each(?) c`; const lists = [JSON.stringify(share.days), JSON.stringify(crewsIn(assignee).map((name) => [assigneeKey(name), name]))]
   if (share.install) return { sql: `${from} WHERE EXISTS (SELECT 1 ${there} AND s.service='Repair')`, values: [...lists, ...values] }
@@ -186,9 +190,9 @@ const overlap = (env: Env, id: string | string[], assignee: string, slot: { star
  const repairs = Boolean(share && !share.install); const meets = repairs && !slot.allDay
  const beside = repairs ? ` AND NOT (s.service='Repair' AND s.acculynx_job_id IS NOT NULL AND s.acculynx_job_id<>?${meets ? ` AND NOT (s.is_all_day=0 AND s.start_ts<? AND (CASE WHEN s.end_ts-s.start_ts IN (${DEFAULT_SECONDS.join(',')}) THEN s.start_ts+1 ELSE s.end_ts END)>?)` : ''})` : ''
  const end = DEFAULT_SECONDS.includes(slot.endTs - slot.startTs) ? slot.startTs + 1 : slot.endTs
- const who = share ? { sql: `EXISTS (SELECT 1 FROM json_each(?) c WHERE instr(s.crews,','||c.value||',')>0)`, value: JSON.stringify(crewsIn(assignee).map(assigneeKey)) } : { sql: `${ASSIGNEE_SQL}=?`, value: assigneeKey(assignee) }
+ const who = share ? { sql: `EXISTS (SELECT 1 FROM json_each(?) c WHERE instr(s.crews,','||c.value||',')>0)`, value: JSON.stringify(crewsIn(assignee).map(assigneeKey)) } : { sql: 's.who=?', value: assigneeKey(assignee) }
  return {
-  sql: `SELECT %s FROM ${share ? WITH_CREWS : 'dispatch_schedule'} s WHERE s.workspace_id=? AND s.id NOT IN (${excluded.map(() => '?').join(',')}) AND ${who.sql} AND s.status<>'Canceled' AND s.start_at>=? AND s.start_ts<?+${gap} AND s.end_ts>?-${gap}${beside}`,
+  sql: `SELECT %s FROM ${SCHEDULE} s WHERE s.workspace_id=? AND s.id NOT IN (${excluded.map(() => '?').join(',')}) AND ${who.sql} AND s.status<>'Canceled' AND s.start_at>=? AND s.start_ts<?+${gap} AND s.end_ts>?-${gap}${beside}`,
   values: [employeeWorkspace(env), ...excluded, who.value, isoDay(slot.startTs - LOOKBACK), slot.endTs, slot.startTs, ...(repairs ? [share!.own] : []), ...(meets ? [end, slot.startTs] : [])],
  }
 }

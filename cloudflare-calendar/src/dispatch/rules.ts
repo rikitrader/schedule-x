@@ -90,10 +90,10 @@ export const nameKey = (name: string) => name.toLowerCase().replace(/[^\p{L}\p{N
 export function streetKey(location: string) { const street = location.split(',')[0].toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim(); return /^\d+ \p{L}/u.test(street) ? street : '' }
 
 /** Spanish letters without their accent, written as one character or as a letter plus a mark ("José", "JOSÉ", "Jose\u0301"). Used
- *  one by one, here and in store.ASSIGNEE_SQL, so both sides always say the same. */
+ *  one by one, here and in store.SCHEDULE, so both sides always say the same. */
 export const NAME_LETTERS: Array<[string, string]> = [...[...'áÁéÉíÍóÓúÚüÜñÑ'].map((c, i): [string, string] => [c, 'aaeeiioouuuunn'[i]]), ['\u0301', ''], ['\u0303', ''], ['\u0308', '']]
 /** One crew or person, however it was typed: "crew a", " Crew  A " and "Crew A" are the same assignee. ASCII-only
- *  lowercasing so it matches SQLite's lower() in the clash check (see store.ASSIGNEE_SQL). */
+ *  lowercasing so it matches SQLite's lower() in the clash check (see store.SCHEDULE). */
 export const assigneeKey = (name: string) => NAME_LETTERS.reduce((out, [from, to]) => out.replaceAll(from, to), name).trim().replace(/\s+/gu, ' ').replace(/[A-Z]/gu, (c) => c.toLowerCase())
 /** "Crew A, Crew B" is two crews. "Smith Roofing, Inc." is one. */
 export function crewsIn(assignee: string) {

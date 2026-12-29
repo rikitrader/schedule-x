@@ -34,11 +34,16 @@ describe('the board asks Work Orders about a repair day', () => {
   })
   it('a refused day says why, and offers the reason only when Work Orders would take one', async () => {
     const w = world((a) => (a.reason ? two() : { ok: false, message: 'Repairs go Wednesday to Saturday.', reason: a.date === MON }))
-    expect((await w.ask('1', MON)).body).toEqual({ error: 'Repairs go Wednesday to Saturday.', offDay: 'not a repair day' })
+    expect((await w.ask('1', MON)).body).toEqual({ error: 'Repairs go Wednesday to Saturday.', offDay: 'outside the normal days' })
     expect((await w.ask('1', WED)).body).toEqual({ error: 'Repairs go Wednesday to Saturday.' }); expect(w.requests).toEqual([])
     expect((await w.ask('1', MON, { offDay: { reason: 'Active leak' } })).status).toBe(202); expect(w.requests[0].offDayReason).toBe('Active leak')
   })
-  it('an installation is asked about only for the limit and keeps its Saturday reason', async () => {
+  it('an installation before the start date asks for the reason of an emergency, which goes along', async () => {
+    const w = world((a) => (a.reason ? two() : { ok: false, message: 'New crew work starts Monday 1/11/2027.', reason: true })); const install = { service: 'Installation' }
+    expect((await w.ask('1', WED, install)).body).toEqual({ error: 'New crew work starts Monday 1/11/2027.', offDay: 'outside the normal days' })
+    expect((await w.ask('1', WED, { ...install, offDay: { reason: 'Roof is open' } })).status).toBe(202); expect(w.requests).toMatchObject([{ service: 'Installation', offDayReason: 'Roof is open' }])
+  })
+  it('an installation is asked about too and keeps its Saturday reason', async () => {
     const w = world(two); const sat = await w.ask('1', SAT, { service: 'Installation' }); expect(sat.body.offDay).toBe('Saturday'); expect(w.asks).toMatchObject([{ service: 'Installation' }])
     expect((await w.ask('1', SAT, { service: 'Installation', offDay: { reason: 'Storm' } })).status).toBe(202)
   })

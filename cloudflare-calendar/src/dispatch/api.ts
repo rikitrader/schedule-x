@@ -184,9 +184,9 @@ export async function askFromEmail(env: Env, ctx: ExecutionContext, deps: EventD
   const body = a.eventId !== null ? { timing, reason: a.reason, ...(a.notes && !kept.includes(a.notes) ? { notes: withNote(kept, a.notes) } : {}) } : { timing, reason: a.reason, title: a.title, location: a.location, service: a.service, assignee: a.assignee, notes: a.notes, acculynxJobId: a.acculynxId, departmentKey: department }
   const principal: Principal = { kind: 'user', email: a.by.email, name: a.by.name, admin: false, roles: new Map([[department, 'operator']]) }
   const request = new Request('https://calendar.internal/api/dispatch/jobs', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
-  let answer: { pending?: { requestId: string; label: string }; error?: string }
+  let answer: { pending?: { requestId: string; label: string }; error?: string; offDay?: string }
   try { answer = await (await save(request, env, ctx, principal, deps, a.eventId, true)).json() } catch (caught) { if (caught instanceof ClientError) return { error: caught.message }; throw caught }
-  return answer.pending ? { requestId: answer.pending.requestId, label: answer.pending.label } : { error: answer.error ?? 'The calendar did not take it. Nothing changed.' }
+  return answer.pending ? { requestId: answer.pending.requestId, label: answer.pending.label } : { error: `${answer.error ?? 'The calendar did not take it. Nothing changed.'}${answer.offDay ? ' An email can\'t give that reason: enter it on the calendar.' : ''}` }
 }
 
 /** `ask`: never written directly, whatever the job is (see askFromEmail). */
@@ -251,8 +251,8 @@ async function save(request: Request, env: Env, ctx: ExecutionContext, principal
   const wasProduction = approvalOn(env) && before !== null && await productionOf(env, before, row?.description ?? '')
   const isNowProduction = approvalOn(env) && await productionOf(env, { departmentKey: job.departmentKey, service: afterService(job), serviceGuessed: job.service === null, acculynxJobId: job.acculynxJobId, assignee: job.assignee ?? before?.assignee ?? '' }, job.description)
   const gated = ask || wasProduction || isNowProduction
-  // "Inspection" on a tear-off would skip the approval and the material check.
-  if (approvalOn(env) && !gated && !toRequest && ['Scheduled', 'Confirmed'].includes(status) && job.service && ['Installation', 'Repair'].includes(guessService(job.title)) && !/\b(?:inspect\w*|estimates?|quotes?|bids?|check|walk)\b/iu.test(job.title) && await productionCrew(env, 'Installation', assignee))
+  // "Inspection" on a tear-off would skip the approval and the material check. An email goes for approval anyway, but not for the check.
+  if (approvalOn(env) && !wasProduction && !isNowProduction && !toRequest && ['Scheduled', 'Confirmed'].includes(status) && job.service && ['Installation', 'Repair'].includes(guessService(job.title)) && !/\b(?:inspect\w*|estimates?|quotes?|bids?|check|walk)\b/iu.test(job.title) && await productionCrew(env, 'Installation', assignee))
     return error(`"${job.title}" for ${assignee} sounds like crew work, but the service says ${job.service}. Choose Installation or Repair so it goes for approval. If it really is an inspection, put the word inspection in the name.`, 409)
   if (toRequest) {
     // Taking a production job off the schedule frees its crew: a cancel, logged in Work Orders, then applied.
@@ -266,15 +266,15 @@ async function save(request: Request, env: Env, ctx: ExecutionContext, principal
     // A new date (or a restored job) on a weekend or federal holiday needs a reason; so does the material for an install or repair.
     const dated = timing && status !== 'Canceled' && (slot !== null || before?.status === 'Canceled' || !row) ? timing.date : null
     const off = dated ? Array.from({ length: timing!.days }, (_, i) => addDaysIso(dated, i)).find((date) => offDayReason(date)) : undefined; const offDay = off ? offDayReason(off) : null
-    // A repair's days are Work Orders' rule. Its answer takes the place of the weekend question; no answer = the question is asked as for any job.
+    // The days of crew work are Work Orders' rule. For a repair its answer takes the place of the weekend question; no answer = the question is asked as for any job.
     const on = dated ? { date: dated, days: timing!.days } : !timing && row && status !== 'Canceled' && assigneeKey(assignee) !== assigneeKey(before!.assignee) ? scheduleOf(before!)
       : !timing && row && status !== 'Canceled' && before?.status === 'Canceled' ? scheduleOf(before) : null // a new crew is a new day for that crew; a restored job takes its old day again
     const service = afterService(job); const rule = gated && on && (service === 'Repair' || (service === 'Installation' && assignee)) ? await repairDays(env, { service, acculynxId: job.acculynxJobId ?? null, crew: assignee, date: on.date, days: on.days, reason: input.offDay ?? null, from: before && !before.request && before.status !== 'Canceled' ? before.date : null }) : null
     const repair = service === 'Repair' ? rule : null
-    if (repair?.ok === false) return json({ error: repair.message, ...(repair.reason ? { offDay: 'not a repair day' } : {}) }, 409)
+    if (rule?.ok === false) return json({ error: rule.message, ...(rule.reason ? { offDay: 'outside the normal days' } : {}) }, 409)
     const share = rule?.ok ? store.shareOf(env, rule.repairsPerDay, service, job.acculynxJobId, Array.from({ length: on!.days }, (_, i) => addDaysIso(on!.date, i))) : undefined
     if (!repair && offDay && !input.offDay) return json({ error: `${shortDate(off!)} is ${/^(Satur|Sun)day$/u.test(offDay) ? 'a ' : ''}${offDay}. ${timing!.days > 1 ? 'If the crew is off that day, end this entry before it and add a second one after it. If they work it, say why.' : 'Pick a working day, or give a reason to work that day.'}`, offDay }, 409)
-    if (repair ? input.offDay : offDay) gates.push(`Off-day override (${offDay ?? 'not a repair day'}): ${input.offDay}`)
+    if (rule ? input.offDay : offDay) gates.push(`Off-day override (${offDay ?? 'outside the normal days'}): ${input.offDay}`)
     const material: MaterialCheck | null = dated && job.acculynxJobId && needsMaterialCheck(job.service) ? await checkMaterial(env, job.acculynxJobId, dated, before?.assignee && job.assignee && job.assignee !== before.assignee ? undefined : { from: before?.date ?? null, ...(before?.date ? { fromDays: scheduleOf(before).days } : {}), ...(timing!.days > 1 ? { days: timing!.days } : {}), crew: job.assignee || before?.assignee || null }) : null
     if (material?.state === 'blocked') return json({ error: material.note, reasons: material.reasons, earliest: material.earliest }, 409)
     if (material) { job.materialCheck = material.state; gates.push(material.note) }
@@ -293,7 +293,7 @@ async function save(request: Request, env: Env, ctx: ExecutionContext, principal
         // A crew clash is answered now; Work Orders only sees changes that could be applied.
         if (kind !== 'cancel' && needsRoom && held && assignee) { const clash = await store.clashMessage(env, jobId, assignee, held, (key) => roleAtLeast(principal.roles.get(key), 'operator'), share); if (clash) return error(clash, 409) }
         const schedule = timing && kind !== 'cancel' ? { date: timing.date, days: timing.days, time: timing.time, minutes: timing.minutes } : scheduleOf(before!)
-        const answer = await hold(env, principal, { kind: kind!, before, job, schedule, source: input.source, reason: input.reason, eventId: row?.id ?? null, gates, offDay: offDay || repair ? input.offDay ?? null : null }, now); if (answer) return answer; logged = kind === 'cancel'
+        const answer = await hold(env, principal, { kind: kind!, before, job, schedule, source: input.source, reason: input.reason, eventId: row?.id ?? null, gates, offDay: offDay || rule ? input.offDay ?? null : null }, now); if (answer) return answer; logged = kind === 'cancel'
       }
     }
     if (ask) return error('It is already on the calendar for that day and time, so there is nothing to change.', 409)
