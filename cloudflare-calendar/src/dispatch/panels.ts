@@ -1,6 +1,7 @@
 import { api, openPanel, panelError, type Draft } from './client'
 import { clock, cityOf, shortDate, type Job } from './rules'
-import { esc, icon, plural } from './view'
+import { systemsHtml, type Systems } from './systems'
+import { esc, icon } from './view'
 import type { Prefill } from './job-dialog'
 
 type OpenJob = (job: Job | null, prefill?: Prefill) => void
@@ -37,20 +38,7 @@ export async function activityPanel() {
   } catch (caught) { panelError((caught as Error).message) }
 }
 
-type Systems = { acculynx: { ok: boolean | null; ranAt: string | null } | null; crm: { configured: boolean; delivered: number; pending: number; failed: number }; crewApp: number | null; assistant: boolean }
-type Line = [state: 'on' | 'warn' | 'off', name: string, detail: string]
 export async function systemsPanel() {
   const root = openPanel('Workflow & setup', '<p class="muted">Checking connections…</p>', true)
-  try {
-    const now = await api<Systems>('/api/dispatch/systems'); const ran = now.acculynx?.ranAt ? new Date(now.acculynx.ranAt).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZone: 'America/Los_Angeles' }) : 'never'
-    const sections: Array<[string, Line[]]> = [
-      ['1 · Intake and triage', [['on', 'Requests queue', 'Anyone with edit access adds a request. Urgent leaks go to the top, and a customer or address that is already here is caught.'], ['on', 'Alesia on WCPR Chat', 'Answers customers first and files a request here when someone wants a visit or has an active leak. A person still books it.'], ['off', 'WhatsApp, Instagram, SMS and email', 'Not customer channels yet. Paste the message into Draft from a message.']]],
-      ['2 · AI review', [[now.assistant ? 'on' : 'off', 'Message reader', 'Reads a pasted message into a draft. Customer text is treated as untrusted, and a person checks and saves it.'], ['on', 'Next opening', 'Fixed rules, not AI: weekdays 8 to 5 with 30 minutes between jobs. Weather, travel and crew skills are still your call.']]],
-      ['3 · Confirm and sync', [['on', 'Slot lock', 'Two people cannot book the same crew at the same time. Canceling frees the slot.'], [now.acculynx ? (now.acculynx.ok ? 'on' : 'warn') : 'off', 'AccuLynx', now.acculynx ? `Comes in three times a day. Last run ${ran}${now.acculynx.ok ? '' : ', which failed'}. Nothing is written back.` : 'Not connected.'], [now.crm.configured ? (now.crm.failed ? 'warn' : 'on') : 'off', 'CRM', `${now.crm.delivered.toLocaleString('en-US')} updates delivered, ${now.crm.pending} waiting, ${now.crm.failed} being retried.`], ['off', 'Google Calendar', 'Not connected.'], ['warn', 'Customer confirmations', 'Draft only. Draft update writes the message and you send it.']]],
-      ['4 · Field and closeout', [['on', 'Check in', 'The next-step button on a job moves it from Confirmed to En route, On site and Complete.'], ['on', 'Closeout checklist', 'Photos, signed scope changes, supervisor check, billing release and warranty follow-up, with who and when. Managers sign the last check and billing.'], [now.crewApp === null ? 'warn' : 'on', 'Crew app', now.crewApp === null ? 'The crew list did not answer just now.' : `${plural(now.crewApp, 'active crew')} in the Assigned to list. Time clock, photos and work orders open in their own apps.`]]],
-      ['5 · Deployment', [['on', 'Sign-in and roles', 'Through the WCPR Hub. Viewers read, operators edit, managers sign off.'], ['on', 'Shared storage and audit log', 'One database for everyone, with every edit in Activity.'], ['on', 'Retry queue', 'CRM updates that fail are sent again until they land.'], ['off', 'Offline use', 'Needs a connection. Print the schedule before going somewhere without signal.']]],
-    ]
-    const label = { on: 'Working', warn: 'Partly', off: 'Not connected' }
-    root.innerHTML = `<p class="muted">Checked just now.</p>${sections.map(([title, lines], index) => `<details${index === 2 ? ' open' : ''}><summary>${title}</summary><ul class="systems">${lines.map(([state, name, detail]) => `<li><span class="light light-${state}">${label[state]}</span><div><b>${name}</b><p>${esc(detail)}</p></div></li>`).join('')}</ul></details>`).join('')}`
-  } catch (caught) { panelError((caught as Error).message) }
+  try { root.innerHTML = systemsHtml(await api<Systems>('/api/dispatch/systems')) } catch (caught) { panelError((caught as Error).message) }
 }
