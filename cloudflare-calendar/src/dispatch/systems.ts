@@ -2,9 +2,9 @@
 import { esc, icon, plural } from './view'
 
 export type Systems = { acculynx: { ok: boolean | null; ranAt: string | null } | null; crm: { configured: boolean; delivered: number; pending: number; failed: number }; crewApp: number | null; assistant: boolean }
-type State = 'on' | 'warn' | 'off'
+type State = 'on' | 'warn' | 'bad' | 'off' // warn = by design, bad = needs a look
 type Line = { icon: string; name: string; detail?: string; state: State; label?: string }
-const LABEL: Record<State, string> = { on: 'Working', warn: 'Partly working', off: 'Disconnected' }
+const LABEL: Record<State, string> = { on: 'Working', warn: 'Partly working', bad: 'Partly working', off: 'Disconnected' }
 
 // Channel icons the brand kit does not have, drawn on its 24px grid and line weight. The kit itself is never edited here.
 const CHANNEL: Record<string, string> = {
@@ -20,7 +20,7 @@ const lineIcon = (name: string) => CHANNEL[name]
   : icon(name).replace('sm', 'lg')
 
 export function systemsHtml(now: Systems) {
-  const ran = now.acculynx?.ranAt ? new Date(now.acculynx.ranAt).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZone: 'America/Los_Angeles' }) : 'never'
+  const ran = now.acculynx?.ranAt ? new Date(now.acculynx.ranAt).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZone: 'America/Los_Angeles' }) : ''
   const sections: Array<[string, Line[]]> = [
     ['Intake and triage', [
       { icon: 'inbox', name: 'Requests queue', detail: 'Editors can add requests. Urgent leaks move to the top. Matching customers and addresses are flagged.', state: 'on' },
@@ -32,14 +32,14 @@ export function systemsHtml(now: Systems) {
       { icon: 'calendar', name: 'Next opening', detail: 'Fixed rules, not AI: weekdays 8 to 5 with 30 minutes between jobs. Weather, travel and crew skills are still your call.', state: 'on' }]],
     ['Confirm and sync', [
       { icon: 'shield-lock', name: 'Slot lock', detail: 'Two people cannot book the same crew at the same time. Canceling frees the slot.', state: 'on' },
-      { icon: 'refresh', name: 'AccuLynx', detail: now.acculynx ? `Comes in three times a day. Last run ${ran}${now.acculynx.ok ? '' : ', which failed'}. Nothing is written back.` : undefined, state: now.acculynx ? (now.acculynx.ok ? 'on' : 'warn') : 'off', label: now.acculynx && !now.acculynx.ok ? 'Last run failed' : undefined },
-      { icon: 'crm', name: 'CRM', detail: `${now.crm.delivered.toLocaleString('en-US')} updates delivered, ${now.crm.pending} waiting, ${now.crm.failed} being retried.`, state: now.crm.configured ? (now.crm.failed ? 'warn' : 'on') : 'off' },
+      { icon: 'refresh', name: 'AccuLynx', detail: now.acculynx ? `Comes in three times a day. ${ran ? `Last run ${ran}${now.acculynx.ok === false ? ', which failed' : ''}.` : 'No run to show yet.'} Nothing is written back.` : undefined, state: now.acculynx ? (now.acculynx.ok ? 'on' : now.acculynx.ok === false ? 'bad' : 'warn') : 'off', label: now.acculynx && !now.acculynx.ok ? (now.acculynx.ok === false ? 'Last run failed' : 'Not run yet') : undefined },
+      { icon: 'crm', name: 'CRM', detail: `${now.crm.delivered.toLocaleString('en-US')} updates delivered, ${now.crm.pending} waiting, ${now.crm.failed} being retried.`, state: now.crm.configured ? (now.crm.failed ? 'bad' : 'on') : 'off' },
       { icon: 'calendar', name: 'Google Calendar', state: 'off' },
       { icon: 'document', name: 'Customer confirmations', detail: '“Draft update” writes the message and you send it.', state: 'warn', label: 'Draft only' }]],
     ['Field and closeout', [
       { icon: 'pin', name: 'Check in', detail: 'The next-step button on a job moves it from Confirmed to En route, On site and Complete.', state: 'on' },
       { icon: 'workorders', name: 'Closeout checklist', detail: 'Photos, signed scope changes, supervisor check, billing release and warranty follow-up, with who and when. Managers sign the last check and billing.', state: 'on' },
-      { icon: 'users', name: 'Crew app', detail: now.crewApp === null ? 'The crew list did not answer just now.' : `${plural(now.crewApp, 'active crew')} in the Assigned to list. Time clock, photos and work orders open in their own apps.`, state: now.crewApp === null ? 'warn' : 'on', label: now.crewApp === null ? 'No answer' : undefined }]],
+      { icon: 'users', name: 'Crew app', detail: now.crewApp === null ? 'The crew list did not answer just now.' : `${plural(now.crewApp, 'active crew')} in the Assigned to list. Time clock, photos and work orders open in their own apps.`, state: now.crewApp === null ? 'bad' : 'on', label: now.crewApp === null ? 'No answer' : undefined }]],
     ['Deployment', [
       { icon: 'key', name: 'Sign-in and roles', detail: 'Through the WCPR Hub. Viewers read, operators edit, managers sign off.', state: 'on' },
       { icon: 'sheet', name: 'Shared storage and audit log', detail: 'One database for everyone, with every edit in Activity.', state: 'on' },

@@ -17,8 +17,9 @@ describe('Workflow & setup screen', () => {
   it('reports live connections as they are', () => {
     expect(status(systemsHtml(good), 'AccuLynx')).toEqual(['on', 'Working'])
     const bad = systemsHtml({ acculynx: { ok: false, ranAt: null }, crm: { configured: true, delivered: 1, pending: 2, failed: 3 }, crewApp: null, assistant: false })
-    expect(status(bad, 'AccuLynx')).toEqual(['warn', 'Last run failed']); expect(status(bad, 'CRM')).toEqual(['warn', 'Partly working'])
-    expect(status(bad, 'Crew app')).toEqual(['warn', 'No answer']); expect(status(bad, 'Message reader')).toEqual(['off', 'Disconnected'])
+    expect(status(bad, 'AccuLynx')).toEqual(['bad', 'Last run failed']); expect(status(bad, 'CRM')).toEqual(['bad', 'Partly working'])
+    expect(status(bad, 'Crew app')).toEqual(['bad', 'No answer']); expect(status(bad, 'Message reader')).toEqual(['off', 'Disconnected'])
+    const never = systemsHtml({ ...good, acculynx: { ok: null, ranAt: null } }); expect(status(never, 'AccuLynx')).toEqual(['warn', 'Not run yet']); expect(never).not.toContain('failed.')
     expect(status(systemsHtml({ ...good, acculynx: null }), 'AccuLynx')).toEqual(['off', 'Disconnected'])
   })
 })
