@@ -133,8 +133,8 @@ export async function planChanges(appointments: Map<string, Appointment>, mappin
   const all = mapping.filter((row) => inWindows(row.start_date, windows)); const held = new Set(mapping.filter((row) => heldBefore.has(row.appointment_id) && !appointments.has(row.appointment_id)).map((row) => row.appointment_id))
   const judged = all.filter((row) => !held.has(row.appointment_id)); let gone = judged.filter((row) => !appointments.has(row.appointment_id))
   const count = (rows: MappingRow[]) => rows.reduce((n, row) => (row.own_status === 'Canceled' ? n : n.set(calendarOf(row), (n.get(calendarOf(row)) ?? 0) + 1)), new Map<string, number>())
-  const had = count(judged); const already = count(mapping.filter((row) => held.has(row.appointment_id)))
-  const silent = new Set([...count(gone)].filter(([name, n]) => name && ((n > 5 && n > had.get(name)! / 2) || (already.has(name) && n === had.get(name)))).map(([name]) => name))
+  const had = count(judged); const already = count(all.filter((row) => held.has(row.appointment_id))) // still in trouble: whatever else it loses is held too
+  const silent = new Set([...count(gone)].filter(([name, n]) => name && ((n > 5 && n > had.get(name)! / 2) || already.has(name))).map(([name]) => name))
   for (const row of gone) if (silent.has(calendarOf(row))) held.add(row.appointment_id)
   gone = gone.filter((row) => !held.has(row.appointment_id))
   const deletesBlocked = gone.length > 20 && gone.length > judged.length / 2 // the same over all calendars together

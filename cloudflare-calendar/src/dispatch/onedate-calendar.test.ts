@@ -134,6 +134,13 @@ describe('one date per job', () => {
       w.set(...visits.slice(0, -1)); await w.sync('2026-12-30T02:00:00Z'); expect(live()).toBe(total - off - 1) // a normal removal works again
     }
   })
+  it('an outage that grows holds the further losses too; once the held entries are settled, removals work again', async () => {
+    const v = (i: number) => at(new Date(Date.UTC(2027, 0, 11 + i)).toISOString().slice(0, 10), { id: `v${i}`, eventType: 'Appointment', title: `Inspection ${i}` }); const day = (n: number) => new Date(Date.parse('2026-12-28T14:00:00Z') + n * 6 * 3_600_000).toISOString()
+    for (const [total, ...runs] of [[20, 9, 4], [12, 4, 2], [8, 0, 5, 1]]) {
+      const w = world(); const visits = Array.from({ length: total }, (_, i) => v(i)); let n = 0; w.set(...visits); await w.sync(day(n++)); for (const left of runs) { w.set(...visits.slice(0, left)); await w.sync(day(n++)); expect(w.count()).toBe(total) }
+      w.set(...visits); await w.sync(day(n++)); w.set(...visits.slice(1)); await w.sync(day(n++)); expect(w.count()).toBe(total - 1)
+    }
+  })
   it('an entry that always fails is asked again less and less often', async () => {
     const w = world(); w.set(at('2027-01-11', { id: 'n1', title: 'Job 11' })); w.breaks.add('2027-01-11'); await w.sync('2026-12-28T14:00:00Z'); let runs = 0
     for (let m = 3; m <= 600; m += 5) { w.later(new Date(Date.parse('2026-12-28T14:00:00Z') + m * 60_000).toISOString()); if (!('skipped' in await catchUp(w.on, outbox))) runs++ }
