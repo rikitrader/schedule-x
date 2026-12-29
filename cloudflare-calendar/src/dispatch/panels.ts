@@ -40,5 +40,7 @@ export async function activityPanel() {
 
 export async function systemsPanel() {
   const root = openPanel('Workflow & setup', '<p class="muted">Checking connections…</p>', true)
-  try { root.innerHTML = systemsHtml(await api<Systems>('/api/dispatch/systems')) } catch (caught) { panelError((caught as Error).message) }
+  // A slow answer must not land in another dialog opened meanwhile: opening one replaces this line.
+  const waiting = root.firstElementChild!
+  try { const now = await api<Systems>('/api/dispatch/systems'); if (waiting.isConnected) root.innerHTML = systemsHtml(now) } catch (caught) { if (waiting.isConnected) { waiting.remove(); panelError((caught as Error).message) } }
 }
