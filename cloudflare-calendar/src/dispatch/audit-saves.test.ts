@@ -149,3 +149,28 @@ it('review 4+5: approving a date for a waiting request never erases a note saved
   const approve = () => applyApprovedChange(w.on, { requestId: 'CR-T1', boardEventId: null, date: DAY, days: 1, time: 540, minutes: 60, assignee: 'Crew A', service: 'Installation' })
   expect((await approve()).ok).toBe(false); expect(rows(w.on, 'SELECT notes FROM dispatch_jobs')).toEqual([{ notes: 'gate code 9' }])
 })
+
+const asking = (during: () => Promise<unknown> | undefined) => syncWorld({ WORKORDERS: { readiness: async () => ({ ok: true, needsMaterial: false, reasons: [], earliest: null, exception: null, workOrders: [] }), requestSchedule: async (q: any) => { await during(); return q.kind === 'cancel' ? { id: null, status: 'applied_immediately', message: '' } : { id: 'CR-T1', status: 'waiting', message: '' } } } })
+const booked = (w: ReturnType<typeof syncWorld>, date = DAY) => applyApprovedChange(w.on, { requestId: 'CR-T1', boardEventId: null, date, days: 1, time: 540, minutes: 60, assignee: 'Crew A', service: 'Installation' })
+it('second review: approving a move of a job on the board never erases what somebody saved at that moment', async () => {
+  for (const [late, kept] of [[{ notes: 'gate code 9' }, { notes: 'gate code 9' }], [{ urgent: true }, { urgent: 1 }], [{ closeout: { photos: true } }, { closeout_json: expect.stringContaining('photos') }]] as const) {
+  const w = asking(() => undefined); const office = as(w.on, 'office'); await office('POST', '/api/dispatch/jobs', job('Reroof', DAY, { service: 'Installation', reason: 'new job' })); expect(await booked(w)).toEqual({ ok: true })
+  const [was] = (await office('GET', `/api/dispatch/board?from=${DAY}&to=${DAY}`)).body.jobs; w.on.CALENDAR_DB.raw.exec("UPDATE pending_changes SET request_id='CR-OLD'")
+  expect((await office('PUT', `/api/dispatch/jobs/${was.id}`, { timing: { date: '2027-03-04', time: 540, minutes: 60 }, reason: 'rain', baseVersion: was.version })).status).toBe(202)
+  expect((await office('GET', '/api/dispatch/search?q=reroof')).body.jobs[0].pending, 'the search says it waits').toBeTruthy()
+  between(w.on, async () => { expect((await as(w.on, 'owner')('PUT', `/api/dispatch/jobs/${was.id}`, late)).status).toBe(200) })
+  expect((await booked(w, '2027-03-04')).ok, JSON.stringify(late)).toBe(false); expect(rows(w.on, 'SELECT notes,urgent,closeout_json,start_at FROM dispatch_schedule')).toMatchObject([{ ...kept, start_at: expect.stringContaining(DAY) }])
+  }
+})
+it('second review: a cancel goes through without the billing tick this person may no longer set, and line breaks are no change', async () => {
+  for (const act of [{ status: 'Canceled' }, { timing: null }]) {
+    let during: (() => Promise<unknown>) | null = null; const w = asking(() => during?.()); const office = as(w.on, 'office')
+    const grant = w.on.CALENDAR_DB.raw.prepare("INSERT INTO calendar_grants (id,department_key,subject,role,created_by,created_at) VALUES (?,?,'office@example.com',?,'x','x')"); grant.run('g1', 'operations', 'manager'); grant.run('g2', 'sales', 'operator'); __resetHubCache()
+    await office('POST', '/api/dispatch/jobs', job('Reroof', DAY, { service: 'Installation', notes: 'a\r\nb', reason: 'new job' })); expect(await booked(w)).toEqual({ ok: true })
+    const [was] = (await office('GET', `/api/dispatch/board?from=${DAY}&to=${DAY}`)).body.jobs; const path = `/api/dispatch/jobs/${was.id}`; expect(was.notes).toBe('a\r\nb')
+    during = async () => { during = null; expect((await as(w.on, 'owner')('PUT', path, { notes: 'late note', reason: 'fix' })).status).toBe(200); w.on.CALENDAR_DB.raw.exec("UPDATE calendar_events SET department_key='sales'; UPDATE dispatch_jobs SET department_key='sales'") }
+    expect(await office('PUT', path, { ...act, notes: 'a\nb', closeout: { billing: true, photos: true }, reason: 'not needed', baseVersion: was.version }), JSON.stringify(act)).toMatchObject({ status: 200 })
+    const [saved] = rows(w.on, `SELECT notes,closeout_json,department_key FROM ${act.status ? 'dispatch_schedule' : 'dispatch_jobs'}`) as Array<Record<string, unknown>>
+    expect(saved).toMatchObject({ notes: 'late note', department_key: 'sales' }); expect(Object.keys(JSON.parse(String(saved.closeout_json)))).toEqual(['photos'])
+  }
+})

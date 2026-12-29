@@ -210,8 +210,11 @@ async function save(request: Request, env: Env, ctx: ExecutionContext, principal
   let base = before
   const onTop = (latest: store.ScheduleRow): store.Saved => {
     const now_ = store.jobFromRow(latest, timezone(env)); base = now_
-    const mine = <K extends 'title' | 'location' | 'notes' | 'service' | 'urgent' | 'departmentKey' | 'acculynxJobId' | 'assignee'>(key: K) => input[key] !== undefined && input[key] !== before![key]
+    const plain = (value: unknown) => (typeof value === 'string' ? value.replace(/\r\n?/gu, '\n') : value) // a form sends its line breaks its own way
+    const mine = <K extends 'title' | 'location' | 'notes' | 'service' | 'urgent' | 'departmentKey' | 'acculynxJobId' | 'assignee'>(key: K) => input[key] !== undefined && plain(input[key]) !== plain(before![key])
     const ticks = Object.fromEntries(Object.entries(input.closeout ?? {}).filter(([key, value]) => value !== Boolean((before!.closeout as Record<string, unknown>)[key])))
+    // The job may have moved to a department where this person is no manager: that tick is left out, the cancel still goes through.
+    for (const step of CLOSEOUT) if (step.lead && !roleAtLeast(principal.roles.get(now_.departmentKey), 'manager')) delete ticks[step.key]
     const kept = mine('notes') ? input.notes! : now_.notes
     return {
       ...job, title: mine('title') ? input.title! : now_.title, location: mine('location') ? input.location! : now_.location, notes: kept, description: now_.fromAccuLynx ? latest.description : kept,

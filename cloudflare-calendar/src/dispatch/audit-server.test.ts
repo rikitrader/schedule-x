@@ -74,8 +74,9 @@ it('C7 the next opening reads only the two weeks it looks at', async () => {
 })
 
 it('C9 amounts in other words are hidden from Limited staff; addresses, phones, times and dates are not', () => {
-  for (const text of ['deposit 2500', 'Deposit: 2,500.00', '2500 deposit', 'balance due 900', 'Invoice 4410 sent', 'USD 3500', '3,500 USD', '3500 dollars', 'paid 1200 cash', 'fee 75', 'saldo 900', 'depósito de 500', '500 de depósito', '1500 dólares', 'anticipo 300', 'price is 12k', '4500 cash', 'check for 3200', 'deposit 500 of 1,000', 'cheque de 900', '800 en efectivo']) expect(redactMoney(text), text).not.toMatch(/\d/u)
-  for (const text of ['12 Oak St, Glendale, CA 91206', 'Call (818) 555-0100', '9:30 AM', 'Mar 2 to Mar 5', '30 squares, 6:12 pitch', 'Job 1584', '2 crews', 'Balance due, call 818-555-0100', 'Job 1584 deposit', 'total 30 squares', 'check 2 vents', 'Payment 5/12', 'paid, 9:30 AM']) expect(redactMoney(text)).toBe(text)
+  for (const text of ['deposit 2500', 'Deposit: 2,500.00', '2500 deposit', 'balance due 900', 'Invoice 4410 sent', 'USD 3500', '3,500 USD', '3500 dollars', 'paid 1200 cash', 'fee 75', 'saldo 900', 'depósito de 500', '500 de depósito', '1500 dólares', 'anticipo 300', 'price is 12k', '4500 cash', 'check for 3200', 'deposit 500 of 1,000', 'cheque de 900', '800 en efectivo', 'paid 2500/5000', 'cost 1200-1500', 'paid 1,200/2,400']) expect(redactMoney(text), text).not.toMatch(/\d/u)
+  for (const text of ['12 Oak St, Glendale, CA 91206', 'Call (818) 555-0100', '9:30 AM', 'Mar 2 to Mar 5', '30 squares, 6:12 pitch', 'Job 1584', '2 crews', 'Balance due, call 818-555-0100', 'Job 1584 deposit', 'total 30 squares', 'check 2 vents', 'Payment 5/12', 'Payment 5/12/2027', 'paid 5/12 2 squares', 'paid, 9:30 AM']) expect(redactMoney(text)).toBe(text)
+  expect(redactMoney('paid 5/12 2500')).toBe('paid 5/12 •••')
 })
 
 it('C9 billing is released only by a manager of the department the job is in, not by moving the job first', async () => {
@@ -109,4 +110,6 @@ it('review 12: a day, an hour or a time zone that does not exist, or an end befo
   const on = makeEnv(); const put = (start: string, end: string, isAllDay = false) => crm(on, 'PUT', 'e1', { title: 'A', start, end, isAllDay, calendarId: 'team', revision: 1 }).then((r) => r.status)
   expect(await put('2027-02-31', '2027-03-03', true)).toBe(400); expect(await put('2027-02-28T25:00:00Z', '2027-03-01T10:00:00Z')).toBe(400); expect(await put('2027-03-01T09:00:00+00:00', '2027-03-01T09:30:00+05:00')).toBe(400)
   expect(await put('2027-03-01T09:00-08:00[America/Nowhere]', '2027-03-01T10:00-08:00[America/Nowhere]')).toBe(400); expect(await put('2027-03-01T09:00-08:00[America/Los_Angeles]', '2027-03-01T10:00-08:00[America/Los_Angeles]')).toBeLessThan(300); expect(await put('2028-02-29', '2028-03-01', true)).toBeLessThan(300)
+  // An offset that is not that zone's, and an hour that the clock change skips.
+  expect(await put('2027-03-01T09:00-05:00[America/Los_Angeles]', '2027-03-01T10:00-05:00[America/Los_Angeles]')).toBe(400); expect(await put('2027-03-14T02:30-08:00[America/Los_Angeles]', '2027-03-14T04:00-07:00[America/Los_Angeles]')).toBe(400)
 })

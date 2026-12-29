@@ -1,5 +1,6 @@
 /// <reference types="@cloudflare/workers-types" />
 import { WorkerEntrypoint } from 'cloudflare:workers'
+import { toZoned } from './event-time'
 import { addChatRequest, type ChatRequest } from './dispatch/chat-intake'
 import { scheduleForDays, bookFromEmail, cancelFromEmail, jobDays, takeOff, type EmailBooking } from './dispatch/email-booking'
 import { crmDelete, crmPut, type CrmResult } from './dispatch/crm-guard'
@@ -50,7 +51,7 @@ function validateEvent(value: unknown, lang: Locale = 'es'): EventInput {
 function realTime(value: string) {
   const [year, month, day] = value.slice(0, 10).split('-').map(Number); const date = new Date(Date.UTC(year, month - 1, day)); if (date.getUTCMonth() !== month - 1 || date.getUTCDate() !== day) return false
   const [hour = 0, minute = 0, second = 0] = value.slice(11, 19).split(/[:.Z+[-]/u).map(Number); if (hour > 23 || minute > 59 || second > 59) return false
-  const zone = /\[(.+)\]$/u.exec(value)?.[1]; if (zone) try { new Intl.DateTimeFormat('en-US', { timeZone: zone }) } catch { return false }
+  const zone = /\[(.+)\]$/u.exec(value)?.[1]; if (zone) try { new Intl.DateTimeFormat('en-US', { timeZone: zone }); toZoned(value, zone) } catch { return false } // also an offset that is not that zone's, or an hour the clock change skips
   return true
 }
 

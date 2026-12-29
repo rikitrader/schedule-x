@@ -26,7 +26,8 @@ function fill(id: string, all: string, values: Array<[string, string]>) {
 }
 
 /** The dates the jobs in memory belong to. Until those of the dates on screen are here, the board says so: an empty day looks like a free one. */
-let loadedView = ''; let failed = ''; let loadedAt = ''
+let loadedView = ''; let failed = ''; let loadedAt = new Date(0)
+const since = () => loadedAt.toLocaleString('en-US', { ...(loadedAt.toDateString() === new Date().toDateString() ? {} : { weekday: 'short', month: 'short', day: 'numeric' }), hour: 'numeric', minute: '2-digit' })
 let found: Job[] = []; let foundMore = false; let foundFor = '' // jobs on other dates for the words in the search box
 const viewKey = () => { const view = period(mode, day); return `${view.from}:${view.to}` }
 function boardNote(message: string, retry?: () => void) {
@@ -87,13 +88,14 @@ async function load() {
     const data = await api<{ jobs: Job[]; requests: Job[]; crews: string[]; pending?: PendingView[]; missing?: Missing[] }>(`/api/dispatch/board?from=${view.from}&to=${view.to}`)
     if (turn !== loading) return // a newer view was asked for while this one was on its way
     if (![data.jobs, data.requests, data.crews, data.pending ?? [], data.missing ?? []].every(Array.isArray)) throw new Error('Incomplete schedule. Please retry.')
-    loadedView = `${view.from}:${view.to}`; failed = ''; loadedAt = new Date().toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })
+    loadedView = `${view.from}:${view.to}`; failed = ''; loadedAt = new Date()
     ;({ jobs, requests, crews } = data); pending = data.pending ?? []; fill('crew', 'All crews', [...crews.map((name): [string, string] => [name, name]), [UNASSIGNED, 'Unassigned']]); notice(session.departments.length ? missingText(data.missing ?? []) : NO_DEPARTMENT); $<HTMLButtonElement>('new-job').disabled = false; render(); if ($<HTMLInputElement>('find').value.trim()) searchAll()
   } catch (caught) { if (turn !== loading) return
     // No signal on a roof: the schedule already here stays, and says how old it is. Signed out or no longer allowed: it goes.
     const denied = caught instanceof ApiError && (caught.status === 401 || caught.status === 403)
-    if (loadedView === viewKey() && !denied) return notice(`Not updated since ${loadedAt}: the calendar could not be reached. Check again before you change a day. It tries again every minute.`)
-    loadedView = ''; jobs = []; requests = []; crews = []; pending = []; $<HTMLButtonElement>('new-job').disabled = true
+    if (loadedView === viewKey() && !denied) return notice(`Not updated since ${since()}: the calendar could not be reached. Check again before you change a day. It tries again every minute.`)
+    // Other dates without signal: the ones already here stay in memory, so going back to them still shows them.
+    if (denied || !loadedView) { loadedView = ''; jobs = []; requests = []; crews = []; pending = []; $<HTMLButtonElement>('new-job').disabled = true }
     failed = (caught as Error).message; render(); notice((caught as Error).message, caught instanceof ApiError && caught.status === 401) }
 }
 function go(nextDay: string, nextMode = mode) { day = nextDay; mode = nextMode; failed = ''; render(); void load() }
