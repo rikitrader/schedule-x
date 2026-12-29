@@ -87,8 +87,9 @@ describe('one date per job', () => {
   })
   it('one AccuLynx calendar that comes back empty removes nothing; a visit without an end time does not stop the others', async () => {
     const w = world(); const visits = Array.from({ length: 8 }, (_, i) => at(`2027-01-${11 + i}`, { id: `v${i}`, eventType: 'Appointment', title: `Inspection ${i}` })); w.set(...visits); await w.sync('2026-12-28T14:00:00Z'); expect(w.count()).toBe(8)
-    w.set(); await w.sync('2026-12-28T20:00:00Z'); expect(w.count()).toBe(8); expect(await w.banner()).toContain('gone from this AccuLynx calendar all at once')
-    w.set(...visits.slice(1)); await w.sync('2026-12-29T02:00:00Z'); expect(w.count()).toBe(7) // one really off
+    w.set(); await w.sync('2026-12-28T20:00:00Z'); expect(w.count()).toBe(8); expect(await w.banner()).toContain('gone from AccuLynx all at once')
+    w.set(...visits.slice(1)); await w.sync('2026-12-29T02:00:00Z'); expect(w.count()).toBe(8); expect(await w.banner()).toContain('gone from AccuLynx all at once') // the one that did not come back stays, listed, until a person cancels it
+    const left = w.on.CALENDAR_DB.raw.prepare("SELECT event_id AS id FROM acculynx_appointments WHERE appointment_id='v0'").get()!.id; expect((await dispatch('office', 'PUT', `/jobs/${left}`, { status: 'Canceled', reason: 'off' }, w.on)).status).toBe(200)
     w.set(...visits.slice(1), at('2027-01-20', { id: 'bad', end: null as never, title: 'No end' }), at('2027-01-21', { id: 'good', eventType: 'Appointment', title: 'Inspection good' })); expect(await w.sync('2026-12-29T14:00:00Z')).toMatchObject({ ok: true, created: 1 }); expect(await w.banner()).toContain('no usable start or end time')
   })
   it('entries the CRM only re-stamped follow AccuLynx again after the repair; one a person changed does not', async () => {
@@ -120,6 +121,18 @@ describe('one date per job', () => {
     const w = world(); const v = (d: string, id: string) => at(d, { id, eventType: 'Appointment', title: `Inspection ${id}` }); w.set(...Array.from({ length: 8 }, (_, i) => v(`2027-01-${11 + i}`, `v${i}`))); await w.sync('2026-12-28T14:00:00Z'); w.set(); await w.sync('2026-12-28T20:00:00Z'); expect(await w.banner()).toContain('all at once')
     for (const r of w.on.CALENDAR_DB.raw.prepare('SELECT id FROM calendar_events').all()) expect((await dispatch('office', 'PUT', `/jobs/${r.id}`, { status: 'Canceled', reason: 'off' }, w.on)).status).toBe(200)
     w.set(v('2027-02-01', 'n1'), v('2027-02-02', 'n2')); await w.sync('2026-12-29T02:00:00Z'); expect(await w.banner()).not.toContain('all at once'); w.set(v('2027-02-01', 'n1')); await w.sync('2026-12-29T14:00:00Z'); expect(w.board()).not.toContain('2027-02-02 Scheduled')
+  })
+  it('canceling some entries of an empty AccuLynx calendar never removes the others, however many; when it recovers, all are the same entries', async () => {
+    const v = (i: number, prefix = 'v') => at(new Date(Date.UTC(2027, 0, 11 + i)).toISOString().slice(0, 10), { id: `${prefix}${i}`, eventType: 'Appointment', title: `Inspection ${i}` })
+    for (const [total, left, off] of [[8, 0, 3], [8, 0, 7], [12, 3, 6], [20, 9, 2], [30, 0, 12]]) {
+      const w = world(); const visits = Array.from({ length: total }, (_, i) => v(i)); w.set(...visits); await w.sync('2026-12-28T14:00:00Z'); w.set(...visits.slice(0, left)); await w.sync('2026-12-28T20:00:00Z')
+      const ids = () => w.on.CALENDAR_DB.raw.prepare('SELECT id FROM dispatch_schedule ORDER BY start_at').all().map((r) => String(r.id)); const first = ids(); expect(first).toHaveLength(total)
+      for (const id of first.slice(left, left + off)) expect((await dispatch('office', 'PUT', `/jobs/${id}`, { status: 'Canceled', reason: 'off' }, w.on)).status).toBe(200)
+      const live = () => w.board().filter((x) => !x.endsWith('Canceled')).length
+      for (const time of ['2026-12-29T02:00:00Z', '2026-12-29T14:00:00Z']) { await w.sync(time); expect(live()).toBe(total - off); expect(await w.banner()).toContain('all at once') }
+      w.set(...visits); await w.sync('2026-12-29T20:00:00Z'); expect(ids()).toEqual(first); expect(live()).toBe(total - off); expect(await w.banner()).not.toContain('all at once')
+      w.set(...visits.slice(0, -1)); await w.sync('2026-12-30T02:00:00Z'); expect(live()).toBe(total - off - 1) // a normal removal works again
+    }
   })
   it('an entry that always fails is asked again less and less often', async () => {
     const w = world(); w.set(at('2027-01-11', { id: 'n1', title: 'Job 11' })); w.breaks.add('2027-01-11'); await w.sync('2026-12-28T14:00:00Z'); let runs = 0

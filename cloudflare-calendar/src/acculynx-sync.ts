@@ -110,7 +110,7 @@ export const versionOf = (event: SyncedEvent) => JSON.stringify({ ...event, desc
 
 const calendarOf = (row: MappingRow) => /(?:^|\n)Calendar: (.+?) · [^\n]*\nAccuLynx #/u.exec(row.description ?? '')?.[1] ?? ''
 /** Pure plan: what to create, update and delete. Deletes only for appointments whose last known date is inside a window that was fully fetched. */
-export async function planChanges(appointments: Map<string, Appointment>, mapping: MappingRow[], windows: Window[], tz: string, departments: Record<string, string>) {
+export async function planChanges(appointments: Map<string, Appointment>, mapping: MappingRow[], windows: Window[], tz: string, departments: Record<string, string>, heldBefore: ReadonlySet<string> = new Set()) {
   const byAppointment = new Map(mapping.map((row) => [row.appointment_id, row]))
   const creates: Array<{ appointmentId: string; event: SyncedEvent; fingerprint: string; eventId?: string }> = []
   const updates: Array<{ appointmentId: string; event: SyncedEvent; fingerprint: string; eventId: string; revision: number; row: MappingRow }> = []
@@ -128,14 +128,19 @@ export async function planChanges(appointments: Map<string, Appointment>, mappin
       else updates.push({ appointmentId: a.id, event, fingerprint, eventId: row.event_id, revision: row.revision, row })
     }
   }
-  // One calendar that suddenly comes back (nearly) empty is an AccuLynx hiccup, not a cleared schedule: nothing of it is removed.
-  // An entry canceled here is settled: it does not count, or the warning would never go away.
-  const all = mapping.filter((row) => inWindows(row.start_date, windows)); const live = (rows: MappingRow[]) => rows.filter((row) => row.own_status !== 'Canceled'); const missing = all.filter((row) => !appointments.has(row.appointment_id))
-  const count = (rows: MappingRow[]) => rows.reduce((n, row) => n.set(calendarOf(row), (n.get(calendarOf(row)) ?? 0) + 1), new Map<string, number>()); const had = count(live(all))
-  const silent = new Map([...count(live(missing))].filter(([name, n]) => name && n > 5 && n > had.get(name)! / 2))
-  const gone = missing.filter((row) => !silent.has(calendarOf(row)))
+  // Many entries gone at once is an AccuLynx hiccup, not a cleared schedule: nothing is removed and they are held by name. A held
+  // entry stays until AccuLynx has it again or a person cancels it here; canceling some never decides about the others.
+  const all = mapping.filter((row) => inWindows(row.start_date, windows)); const held = new Set(mapping.filter((row) => heldBefore.has(row.appointment_id) && !appointments.has(row.appointment_id)).map((row) => row.appointment_id))
+  const judged = all.filter((row) => !held.has(row.appointment_id)); let gone = judged.filter((row) => !appointments.has(row.appointment_id))
+  const count = (rows: MappingRow[]) => rows.reduce((n, row) => (row.own_status === 'Canceled' ? n : n.set(calendarOf(row), (n.get(calendarOf(row)) ?? 0) + 1)), new Map<string, number>())
+  const had = count(judged); const already = count(mapping.filter((row) => held.has(row.appointment_id)))
+  const silent = new Set([...count(gone)].filter(([name, n]) => name && ((n > 5 && n > had.get(name)! / 2) || (already.has(name) && n === had.get(name)))).map(([name]) => name))
+  for (const row of gone) if (silent.has(calendarOf(row))) held.add(row.appointment_id)
+  gone = gone.filter((row) => !held.has(row.appointment_id))
+  const deletesBlocked = gone.length > 20 && gone.length > judged.length / 2 // the same over all calendars together
+  if (deletesBlocked) { for (const row of gone) held.add(row.appointment_id); gone = [] }
   for (const row of gone) if (editedSinceSync(row)) conflicts.push({ kind: 'delete', appointmentId: row.appointment_id, eventId: row.event_id, row })
-  return { creates, updates, deletes: gone.filter((row) => !editedSinceSync(row)), conflicts, fingerprints, jobIds, listed: new Set<string>(), silent, unreadable }
+  return { creates, updates, deletes: gone.filter((row) => !editedSinceSync(row)), conflicts, fingerprints, jobIds, listed: new Set<string>(), held, deletesBlocked, unreadable }
 }
 
 export async function runAccuLynxSync(env: Env, outbox: OutboxFn, nowDate = new Date()) {
@@ -161,14 +166,13 @@ async function syncOnce(env: Env, outbox: OutboxFn, nowDate: Date) {
   try {
     const appointments = await fetchAppointments(env, windows)
     const mapping = (await env.CALENDAR_DB.prepare('SELECT m.appointment_id, m.event_id, m.start_date, m.fingerprint, m.synced_at, e.revision, e.updated_at, e.title, e.start_at, e.end_at, e.location, e.department_key, e.description, d.service AS own_service, d.acculynx_job_id AS own_acculynx_job_id, d.status AS own_status FROM acculynx_appointments m LEFT JOIN calendar_events e ON e.workspace_id=? AND e.id=m.event_id LEFT JOIN dispatch_jobs d ON d.workspace_id=e.workspace_id AND d.id=e.id AND d.is_request=0').bind(workspaceId).all<MappingRow>()).results
-    const plan = await planChanges(appointments, mapping, windows, tz, departmentMap(env))
-    // Safety: an AccuLynx outage that returns empty pages must not wipe the calendar.
-    const candidates = mapping.filter((row) => inWindows(row.start_date, windows)).length
-    const removals = plan.deletes.length + plan.conflicts.filter((c) => c.kind === 'delete').length
-    const deletesBlocked = removals > 20 && removals > candidates / 2
+    const heldBefore = (await readState(env, 'held_removals')) ?? '[]'
+    const plan = await planChanges(appointments, mapping, windows, tz, departmentMap(env), new Set(JSON.parse(heldBefore) as string[])); const { deletesBlocked } = plan
+    // Remembered before anything is written: a run that stops halfway must not judge these again.
+    const heldNow = JSON.stringify([...plan.held].sort()); if (heldNow !== heldBefore) await writeState(env, 'held_removals', heldNow, now).run()
     // Approval gate: production appointments from today on become Work Orders requests instead of board writes.
     const approval = approvalOn(env) ? await holdProduction(env, plan, deletesBlocked, today.toString(), tz, now) : null
-    if (approval) await listDifferences(env, appointments, mapping, plan, deletesBlocked, removals, today.toString(), tz, now)
+    if (approval) await listDifferences(env, appointments, mapping, plan, deletesBlocked, today.toString(), tz, now)
     const statements: D1PreparedStatement[] = []; const cuts: number[] = [0]
     // Every sync change is audited with the board copy before and AccuLynx's after; writes after the first run only if it ran.
     const audit = (action: string, department: string, target: string, detail: unknown, when?: { sql: string; values: unknown[] }) => env.CALENDAR_DB.prepare(`INSERT INTO calendar_audit_log (id, actor, action, department_key, target, detail_json, created_at) SELECT ?,?,?,?,?,?,? WHERE ${when?.sql ?? '1=1'}`)
@@ -410,7 +414,7 @@ const sameDays = (a: Schedule, b: Schedule) => a.date === b.date && lastDateOf(a
 const MAX_LISTED = 40
 /** What AccuLynx and this calendar disagree about after this run, for the banner on the board: another day, an entry AccuLynx
  *  no longer has, a mass removal that was not applied, and how many entries still wait for a next run. */
-async function listDifferences(env: Env, appointments: Map<string, Appointment>, mapping: MappingRow[], plan: Plan, deletesBlocked: boolean, removals: number, today: string, tz: string, now: string) {
+async function listDifferences(env: Env, appointments: Map<string, Appointment>, mapping: MappingRow[], plan: Plan, deletesBlocked: boolean, today: string, tz: string, now: string) {
   const lines: Array<{ date: string; title: string; departmentKey: string; message: string }> = []; const fixed = new Set([...plan.updates.map((u) => u.appointmentId), ...plan.deletes.map((d) => d.appointment_id)])
   const waiting = new Set((await env.CALENDAR_DB.prepare("SELECT appointment_id FROM acculynx_requests WHERE status='waiting'").all<{ appointment_id: string }>()).results.map((row) => row.appointment_id))
   const told = new Set((await env.CALENDAR_DB.prepare("SELECT event_id FROM schedule_write_log WHERE created_at=? AND source='acculynx' AND result IN ('refused','unreachable','deferred')").bind(now).all<{ event_id: string | null }>()).results.map((row) => row.event_id))
@@ -430,9 +434,9 @@ async function listDifferences(env: Env, appointments: Map<string, Appointment>,
   lines.sort((a, b) => a.date.localeCompare(b.date))
   const more = lines.splice(MAX_LISTED).length
   if (more) lines.push({ date: today, title: `${more} more`, departmentKey: 'operations', message: 'have another day in AccuLynx than here.' })
-  for (const [name, n] of plan.silent) lines.push({ date: today, title: `${name}: ${n} entries`, departmentKey: 'operations', message: 'are gone from this AccuLynx calendar all at once, so nothing was removed here. Check AccuLynx; if they are really off, cancel them here.' })
+  const heldHere = mapping.filter((row) => plan.held.has(row.appointment_id) && row.start_at && row.end_at && row.own_status !== 'Canceled' && lastDay(row, tz) >= today).reduce((n, row) => n.set(calendarOf(row), (n.get(calendarOf(row)) ?? 0) + 1), new Map<string, number>())
+  for (const [name, n] of heldHere) lines.push({ date: today, title: `${name || 'AccuLynx'}: ${n} ${n === 1 ? 'entry' : 'entries'}`, departmentKey: 'operations', message: 'gone from AccuLynx all at once, so nothing was removed here. Check AccuLynx; cancel here each one that is really off. The others stay.' })
   for (const a of plan.unreadable.slice(0, 20)) lines.push({ date: /^\d{4}-\d\d-\d\d/u.exec(String(a.start))?.[0] ?? today, title: a.title || 'AccuLynx appointment', departmentKey: 'operations', message: 'has no usable start or end time in AccuLynx, so it was not read. Fix its times there.' })
-  if (deletesBlocked) lines.push({ date: today, title: `${removals} entries`, departmentKey: 'operations', message: 'are gone from AccuLynx all at once, so nothing was removed here. Check AccuLynx; if they are really off, cancel them here.' })
   if (lines.length) await env.CALENDAR_DB.batch(lines.map((l) => logStatement(env, { source: 'acculynx', kind: 'differs', requester: 'AccuLynx sync', proposed: { date: l.date, title: l.title, departmentKey: l.departmentKey }, result: 'differs', message: l.message }, now)))
 }
 
