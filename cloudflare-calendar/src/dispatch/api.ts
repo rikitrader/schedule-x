@@ -106,6 +106,12 @@ function describe(before: Job, after: Job) {
   return out
 }
 
+/** Work Orders took the crew off these days already, so the board has to follow even if somebody saved a note meanwhile: tried again on the job as it is now. */
+async function onLatest(env: Env, id: string, write: (latest: store.ScheduleRow) => Promise<boolean>) {
+  for (let tries = 0; tries < 3; tries += 1) { const latest = await store.findScheduled(env, id); if (!latest) return false; if (await write(latest)) return true }
+  return false
+}
+
 async function readJob(env: Env, id: string): Promise<Job> {
   const row = await store.findScheduled(env, id); if (row) return store.jobFromRow(row, timezone(env))
   const request = await store.findRequest(env, id); if (request) return store.jobFromRequest(request)
@@ -158,12 +164,6 @@ async function hold(env: Env, principal: Principal, h: HoldInput, now: string): 
     return json({ pending: { requestId: outcome.requestId, label, message: outcome.message || `Sent for approval as ${label}. The board keeps the current schedule until it is approved.` }, job: h.before && !h.before.request ? h.before : null }, 202)
   }
   return json({ error: outcome.message, ...(outcome.kind === 'refused' ? { refused: true } : {}) }, outcome.kind === 'refused' ? 409 : 503)
-}
-
-/** Work Orders took the crew off these days already, so the board has to follow even if somebody saved a note meanwhile: tried again on the job as it is now. */
-async function onLatest(env: Env, id: string, write: (latest: store.ScheduleRow) => Promise<boolean>) {
-  for (let tries = 0; tries < 3; tries += 1) { const latest = await store.findScheduled(env, id); if (!latest) return false; if (await write(latest)) return true }
-  return false
 }
 
 async function save(request: Request, env: Env, ctx: ExecutionContext, principal: Principal, deps: EventDeps, id: string | null) {
