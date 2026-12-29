@@ -149,8 +149,8 @@ export function jobDialog(ctx: DialogContext, job: Job | null, prefill: Prefill 
     const who = field('assignee').value; if (!who) return panelError('Pick who is going first.')
     const length = Number(field('minutes').value) || 60; panelError('')
     try {
-      const { opening } = await api<{ opening: Opening | null }>(`/api/dispatch/opening?assignee=${encodeURIComponent(who)}&minutes=${length}`)
-      if (!opening) return panelError(`${who} has no ${length}-minute opening in the next 14 days.`)
+      const { opening, crewDays } = await api<{ opening: Opening | null; crewDays?: boolean }>(`/api/dispatch/opening?assignee=${encodeURIComponent(who)}&minutes=${length}&service=${encodeURIComponent(field('service').value)}${job?.acculynxJobId ? `&job=${encodeURIComponent(job.acculynxJobId)}` : ''}`)
+      if (!opening) return panelError(`${who} has no ${length}-minute opening in the next ${crewDays ? 'four weeks of days for this kind of work' : '14 days'}.`)
       field('date').value = first = opening.date; field('lastDate').value = ''; several(); field('time').value = toTime(opening.time); field('minutes').value = String(length); toast(`${who} is open ${shortDate(opening.date)} at ${clock(opening.time)}.`)
     } catch (caught) { panelError((caught as Error).message) }
   })

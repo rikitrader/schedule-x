@@ -4,7 +4,7 @@ import { toZoned } from '../event-time'
 import { employeeWorkspace, timezone, type Env } from '../tenant'
 import { ClientError } from '../util'
 import { fnv } from './approval'
-import { BUFFER_MINUTES, SEARCH_DAYS, assigneeKey, clock, guessService, nameKey, shortDate, streetKey, type Busy, type Closeout, type Job, type Service, type Status } from './rules'
+import { BUFFER_MINUTES, NAME_LETTERS, SEARCH_DAYS, assigneeKey, clock, crewsIn, guessService, nameKey, shortDate, streetKey, type Busy, type Closeout, type Job, type Service, type Status } from './rules'
 
 export type ScheduleRow = {
   id: string; department_key: string; title: string; start_at: string; end_at: string; is_all_day: number; description: string; location: string; revision: number
@@ -90,10 +90,11 @@ export async function searchJobs(env: Env, departments: string[], words: string[
   return jobs.slice(0, max)
 }
 
-/** What an assignee already has in the two weeks the next opening is looked for in, whatever department it sits in. */
-export async function busyTimes(env: Env, assignee: string, now: number): Promise<Busy[]> {
-  const rows = await env.CALENDAR_DB.prepare(`SELECT start_ts AS start, end_ts AS end FROM dispatch_schedule s WHERE workspace_id=? AND ${ASSIGNEE_SQL}=? AND status<>'Canceled' AND start_at>=? AND start_at<? AND start_ts<? AND end_ts>?`)
-    .bind(employeeWorkspace(env), assigneeKey(assignee), isoDay(now - LOOKBACK), isoDay(now + (SEARCH_DAYS + 3) * 86400), now + (SEARCH_DAYS + 1) * 86400, now - BUFFER_MINUTES * 60).all<Busy>()
+/** What an assignee already has in the days the next opening is looked for in, whatever department it sits in. `beside`: a repair of this
+ *  AccuLynx job is looking; another repair without a start time is not in its way (Work Orders counts them). */
+export async function busyTimes(env: Env, assignee: string, now: number, days = SEARCH_DAYS, beside: string | null = null): Promise<Busy[]> {
+  const rows = await env.CALENDAR_DB.prepare(`SELECT start_ts AS start, end_ts AS end FROM dispatch_schedule s WHERE workspace_id=? AND ${ASSIGNEE_SQL}=? AND status<>'Canceled' AND start_at>=? AND start_at<? AND start_ts<? AND end_ts>?${beside ? " AND NOT (s.is_all_day=1 AND s.service='Repair' AND s.acculynx_job_id IS NOT NULL AND s.acculynx_job_id<>?)" : ''}`)
+    .bind(employeeWorkspace(env), assigneeKey(assignee), isoDay(now - LOOKBACK), isoDay(now + (days + 3) * 86400), now + (days + 1) * 86400, now - BUFFER_MINUTES * 60, ...(beside ? [beside] : [])).all<Busy>()
   return rows.results
 }
 
@@ -146,35 +147,49 @@ export function requestUnchanged(env: Env, row: RequestRow): Condition {
 }
 export const both = (a: Condition, b: Condition): Condition => ({ sql: `(${a.sql}) AND (${b.sql})`, values: [...a.values, ...b.values] })
 export const ALWAYS: Condition = { sql: '1=1', values: [] }
-/** The view's assignee as an assigneeKey(): trimmed, runs of spaces folded, ASCII lowercase. */
-export const ASSIGNEE_SQL = "lower(replace(replace(replace(trim(s.assignee), '    ', ' '), '  ', ' '), '  ', ' '))"
+/** The view's assignee as an assigneeKey(): no accents, trimmed, runs of spaces folded, ASCII lowercase. */
+export const ASSIGNEE_SQL = `lower(replace(replace(replace(trim(${NAME_LETTERS.reduce((sql, [from, to]) => `replace(${sql},'${from}','${to}')`, 's.assignee')}), '    ', ' '), '  ', ' '), '  ', ' '))`
+/** The schedule with the crews of each entry as ",crew a,crew b,": the same split as crewsIn(). In two layers, because D1 refuses an
+ *  expression more than 100 levels deep. */
+const WITH_CREWS = `(SELECT k.*, ','||replace(replace(replace(replace(k.who,';',','),'+',','),', ',','),' ,',',')||',' AS crews FROM (SELECT s.*, ${ASSIGNEE_SQL} AS who FROM dispatch_schedule s) k)`
 /**
  * More than one repair for a crew on one day (owner rule 2026-12-29). The rule and the limit live in Work Orders; the board only counts,
- * inside the same transaction that writes. `own` is this repair's AccuLynx job, `days` the days it takes, each from midnight to midnight.
+ * inside the same transaction that writes. Work Orders sends the limit with a repair and with an installation: without it nothing here
+ * applies. `own` is this job's AccuLynx id, `days` the days it takes, each from midnight to midnight.
  */
-export type Share = { limit: number; own: string; days: Array<[number, number]> }
+export type Share = { limit: number; own: string; install: boolean; days: Array<[number, number]> }
 export function shareOf(env: Env, limit: unknown, service: string | null | undefined, own: string | null | undefined, dates: string[]): Share | undefined {
-  if (service !== 'Repair' || !own || !Number.isInteger(limit) || Number(limit) < 1) return undefined
-  return { limit: Number(limit), own, days: dates.map((date) => { const day = allDaySlot(env, date, 1); return [day.startTs, day.endTs] }) }
+  const install = service === 'Installation'
+  if ((!install && (service !== 'Repair' || !own)) || !Number.isInteger(limit) || Number(limit) < 1) return undefined
+  return { limit: Number(limit), own: own ?? '', install, days: dates.map((date) => { const day = allDaySlot(env, date, 1); return [day.startTs, day.endTs] }) }
 }
-/** The days of a repair that are taken: an installation is on it at any hour, or it already has as many other repairs as the limit leaves room for. */
+/** The days that are taken, for each crew in the entry. For a repair: an installation is on it at any hour, or it already has as many other
+ *  repairs as the limit leaves room for. For an installation: a repair is on it at any hour. */
 const fullDays = (env: Env, id: string | string[], assignee: string, share: Share): Condition => {
-  const there = `FROM dispatch_schedule s WHERE s.workspace_id=? AND s.id NOT IN (SELECT value FROM json_each(?)) AND ${ASSIGNEE_SQL}=? AND s.status<>'Canceled' AND s.start_at>=? AND s.start_ts<json_extract(y.value,'$[1]') AND s.end_ts>json_extract(y.value,'$[0]')`
-  const values = [employeeWorkspace(env), JSON.stringify([id].flat()), assigneeKey(assignee), isoDay(share.days[0][0] - LOOKBACK)]
+  const there = `FROM ${WITH_CREWS} s WHERE s.workspace_id=? AND s.id NOT IN (SELECT value FROM json_each(?)) AND instr(s.crews,','||json_extract(c.value,'$[0]')||',')>0 AND s.status<>'Canceled' AND s.start_at>=? AND s.start_ts<json_extract(y.value,'$[1]') AND s.end_ts>json_extract(y.value,'$[0]')`
+  const values = [employeeWorkspace(env), JSON.stringify([id].flat()), isoDay(share.days[0][0] - LOOKBACK)]
+  const from = `SELECT json_extract(y.value,'$[0]') AS day, json_extract(c.value,'$[1]') AS crew FROM json_each(?) y, json_each(?) c`; const lists = [JSON.stringify(share.days), JSON.stringify(crewsIn(assignee).map((name) => [assigneeKey(name), name]))]
+  if (share.install) return { sql: `${from} WHERE EXISTS (SELECT 1 ${there} AND s.service='Repair')`, values: [...lists, ...values] }
   return {
-    sql: `SELECT json_extract(y.value,'$[0]') AS day FROM json_each(?) y WHERE EXISTS (SELECT 1 ${there} AND s.service='Installation') OR (SELECT COUNT(DISTINCT COALESCE(s.acculynx_job_id,s.id)) ${there} AND s.service='Repair' AND COALESCE(s.acculynx_job_id,'')<>?)>=?`,
-    values: [JSON.stringify(share.days), ...values, ...values, share.own, share.limit],
+    sql: `${from} WHERE EXISTS (SELECT 1 ${there} AND s.service='Installation') OR (SELECT COUNT(DISTINCT COALESCE(s.acculynx_job_id,s.id)) ${there} AND s.service='Repair' AND COALESCE(s.acculynx_job_id,'')<>?)>=?`,
+    values: [...lists, ...values, ...values, share.own, share.limit],
   }
 }
+/** Lengths the apps fill in when nobody writes one: 1 hour in the board's form, 4 hours for an emailed repair, 8 hours for a crew day. The
+ *  entry does not say who wrote it, so next to another repair these lengths never block: only the start time counts. */
+const DEFAULT_SECONDS = [3600, 14400, 28800]
 // The travel gap is between two timed jobs. An all-day entry ends at midnight, so the next morning is free for the same crew.
 const overlap = (env: Env, id: string | string[], assignee: string, slot: { startTs: number; endTs: number; allDay?: boolean }, share?: Share): Condition => {
  const excluded = Array.isArray(id) ? id : [id]
  const gap = slot.allDay ? '0' : `(CASE WHEN s.is_all_day=1 THEN 0 ELSE ${BUFFER_MINUTES * 60} END)`
- // Another job's repair is not in the way of a repair, unless both have a start time and the times meet.
- const beside = share ? ` AND NOT (s.service='Repair' AND s.acculynx_job_id IS NOT NULL AND s.acculynx_job_id<>?${slot.allDay ? '' : ' AND s.is_all_day=1'})` : ''
+ // Another job's repair is not in the way of a repair, unless a person wrote a start time on both and the written times meet. No travel gap.
+ const repairs = Boolean(share && !share.install); const meets = repairs && !slot.allDay
+ const beside = repairs ? ` AND NOT (s.service='Repair' AND s.acculynx_job_id IS NOT NULL AND s.acculynx_job_id<>?${meets ? ` AND NOT (s.is_all_day=0 AND s.start_ts<? AND (CASE WHEN s.end_ts-s.start_ts IN (${DEFAULT_SECONDS.join(',')}) THEN s.start_ts+1 ELSE s.end_ts END)>?)` : ''})` : ''
+ const end = DEFAULT_SECONDS.includes(slot.endTs - slot.startTs) ? slot.startTs + 1 : slot.endTs
+ const who = share ? { sql: `EXISTS (SELECT 1 FROM json_each(?) c WHERE instr(s.crews,','||c.value||',')>0)`, value: JSON.stringify(crewsIn(assignee).map(assigneeKey)) } : { sql: `${ASSIGNEE_SQL}=?`, value: assigneeKey(assignee) }
  return {
-  sql: `SELECT %s FROM dispatch_schedule s WHERE s.workspace_id=? AND s.id NOT IN (${excluded.map(() => '?').join(',')}) AND ${ASSIGNEE_SQL}=? AND s.status<>'Canceled' AND s.start_at>=? AND s.start_ts<?+${gap} AND s.end_ts>?-${gap}${beside}`,
-  values: [employeeWorkspace(env), ...excluded, assigneeKey(assignee), isoDay(slot.startTs - LOOKBACK), slot.endTs, slot.startTs, ...(share ? [share.own] : [])],
+  sql: `SELECT %s FROM ${share ? WITH_CREWS : 'dispatch_schedule'} s WHERE s.workspace_id=? AND s.id NOT IN (${excluded.map(() => '?').join(',')}) AND ${who.sql} AND s.status<>'Canceled' AND s.start_at>=? AND s.start_ts<?+${gap} AND s.end_ts>?-${gap}${beside}`,
+  values: [employeeWorkspace(env), ...excluded, who.value, isoDay(slot.startTs - LOOKBACK), slot.endTs, slot.startTs, ...(repairs ? [share!.own] : []), ...(meets ? [end, slot.startTs] : [])],
  }
 }
 export function slotFree(env: Env, id: string | string[], assignee: string, slot: { startTs: number; endTs: number; allDay?: boolean } | null, share?: Share): Condition {
@@ -189,12 +204,16 @@ export async function clashMessage(env: Env, id: string | string[], assignee: st
   const clash = overlap(env, id, assignee, slot, share)
   const row = await env.CALENDAR_DB.prepare(`${clash.sql.replace('%s', '*')} ORDER BY s.start_ts LIMIT 1`).bind(...clash.values).first<ScheduleRow>()
   if (!row && share) {
-    const full = fullDays(env, id, assignee, share); const taken = await env.CALENDAR_DB.prepare(`${full.sql} LIMIT 1`).bind(...full.values).first<{ day: number }>()
-    return taken ? `${assignee} is full on ${shortDate(Temporal.Instant.fromEpochMilliseconds(taken.day * 1000).toZonedDateTimeISO(timezone(env)).toPlainDate().toString())}: a crew can have ${share.limit === 1 ? '1 repair' : `${share.limit} repairs`} a day, and none on a day with an installation. Pick another day or crew.` : null
+    const full = fullDays(env, id, assignee, share); const taken = await env.CALENDAR_DB.prepare(`${full.sql} LIMIT 1`).bind(...full.values).first<{ day: number; crew: string }>()
+    if (!taken) return null
+    const day = shortDate(Temporal.Instant.fromEpochMilliseconds(taken.day * 1000).toZonedDateTimeISO(timezone(env)).toPlainDate().toString())
+    return share.install ? `${taken.crew} has a repair on ${day}, and an installation can't go on the same day. Pick another day or crew.`
+      : `${taken.crew} is full on ${day}: a crew can have ${share.limit === 1 ? '1 repair' : `${share.limit} repairs`} a day, and none on a day with an installation. Pick another day or crew.`
   }
   if (!row) return null
   const job = jobFromRow(row, timezone(env)); const when = job.allDay ? `all day ${shortDate(job.date)}` : `${shortDate(job.date)}, ${clock(job.time)} to ${clock((job.time + job.minutes) % 1440)}`
-  return `${assignee} already has ${visible(row.department_key) ? job.title : 'another job'} on ${when}. Leave 30 minutes between jobs, or pick another time or crew.`
+  const advice = share && !share.install && row.service === 'Repair' && row.acculynx_job_id ? 'Start this repair after it, or leave the start time blank.' : 'Leave 30 minutes between jobs, or pick another time or crew.'
+  return `${assignee} already has ${visible(row.department_key) ? job.title : 'another job'} on ${when}. ${advice}`
 }
 
 const metaStatement = (env: Env, job: Saved, isRequest: boolean, now: string, when: Condition) => env.CALENDAR_DB.prepare(`INSERT INTO dispatch_jobs (workspace_id,id,is_request,department_key,service,assignee,status,notes,urgent,closeout_json,title,location,minutes,created_at,updated_at,acculynx_job_id,material_check)

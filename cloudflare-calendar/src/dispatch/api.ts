@@ -5,10 +5,10 @@ import { roleAtLeast, type Principal } from '../auth'
 import { audit, requestedDepartment, type EventDeps } from '../departments'
 import { brandName, employeeWorkspace, timezone, type Env } from '../tenant'
 import { ClientError, error, json } from '../util'
-import { approvalOn, clearForCanceled, crLabel, fnv, gate, isProduction, logStatement, openProposals, productionCrew, repairDays, scheduleOf, type GateSource, type Schedule } from './approval'
+import { approvalOn, clearForCanceled, crLabel, fnv, gate, isProduction, logStatement, notThere, openDays, openProposals, productionCrew, repairDays, scheduleOf, type GateSource, type OpenDaysAsk, type Schedule } from './approval'
 import { draftFromMessage } from './intake'
 import { ACCULYNX_JOB_ID, checkMaterial, needsMaterialCheck, type MaterialCheck } from './material'
-import { CLOSEOUT, SERVICES, STATUSES, assigneeKey, cleanAssignee, clock, guessService, nameKey, nextOpening, redactMoney, shortDate, streetKey, type Busy, type Closeout, type Job, type Opening, type Service, type Status } from './rules'
+import { CLOSEOUT, SEARCH_DAYS, SERVICES, STATUSES, assigneeKey, cleanAssignee, clock, guessService, nameKey, nextOpening, redactMoney, shortDate, streetKey, type Busy, type Closeout, type Job, type Opening, type Service, type Status } from './rules'
 import { offDayReason } from './work-calendar'
 import * as store from './store'
 
@@ -267,10 +267,12 @@ async function save(request: Request, env: Env, ctx: ExecutionContext, principal
     const dated = timing && status !== 'Canceled' && (slot !== null || before?.status === 'Canceled' || !row) ? timing.date : null
     const off = dated ? Array.from({ length: timing!.days }, (_, i) => addDaysIso(dated, i)).find((date) => offDayReason(date)) : undefined; const offDay = off ? offDayReason(off) : null
     // A repair's days are Work Orders' rule. Its answer takes the place of the weekend question; no answer = the question is asked as for any job.
-    const on = dated ? { date: dated, days: timing!.days } : !timing && row && status !== 'Canceled' && assigneeKey(assignee) !== assigneeKey(before!.assignee) ? scheduleOf(before!) : null // a new crew is a new day for that crew
-    const repair = gated && on && afterService(job) === 'Repair' ? await repairDays(env, { acculynxId: job.acculynxJobId ?? null, crew: assignee, date: on.date, days: on.days, reason: input.offDay ?? null, from: before && !before.request && before.status !== 'Canceled' ? before.date : null }) : null
+    const on = dated ? { date: dated, days: timing!.days } : !timing && row && status !== 'Canceled' && assigneeKey(assignee) !== assigneeKey(before!.assignee) ? scheduleOf(before!)
+      : !timing && row && status !== 'Canceled' && before?.status === 'Canceled' ? scheduleOf(before) : null // a new crew is a new day for that crew; a restored job takes its old day again
+    const service = afterService(job); const rule = gated && on && (service === 'Repair' || (service === 'Installation' && assignee)) ? await repairDays(env, { service, acculynxId: job.acculynxJobId ?? null, crew: assignee, date: on.date, days: on.days, reason: input.offDay ?? null, from: before && !before.request && before.status !== 'Canceled' ? before.date : null }) : null
+    const repair = service === 'Repair' ? rule : null
     if (repair?.ok === false) return json({ error: repair.message, ...(repair.reason ? { offDay: 'not a repair day' } : {}) }, 409)
-    const share = repair ? store.shareOf(env, repair.repairsPerDay, 'Repair', job.acculynxJobId, Array.from({ length: on!.days }, (_, i) => addDaysIso(on!.date, i))) : undefined
+    const share = rule?.ok ? store.shareOf(env, rule.repairsPerDay, service, job.acculynxJobId, Array.from({ length: on!.days }, (_, i) => addDaysIso(on!.date, i))) : undefined
     if (!repair && offDay && !input.offDay) return json({ error: `${shortDate(off!)} is ${/^(Satur|Sun)day$/u.test(offDay) ? 'a ' : ''}${offDay}. ${timing!.days > 1 ? 'If the crew is off that day, end this entry before it and add a second one after it. If they work it, say why.' : 'Pick a working day, or give a reason to work that day.'}`, offDay }, 409)
     if (repair ? input.offDay : offDay) gates.push(`Off-day override (${offDay ?? 'not a repair day'}): ${input.offDay}`)
     const material: MaterialCheck | null = dated && job.acculynxJobId && needsMaterialCheck(job.service) ? await checkMaterial(env, job.acculynxJobId, dated, before?.assignee && job.assignee && job.assignee !== before.assignee ? undefined : { from: before?.date ?? null, ...(before?.date ? { fromDays: scheduleOf(before).days } : {}), ...(timing!.days > 1 ? { days: timing!.days } : {}), crew: job.assignee || before?.assignee || null }) : null
@@ -333,6 +335,11 @@ async function remove(url: URL, env: Env, ctx: ExecutionContext, principal: Prin
 const redactJob = (job: Job): Job => ({ ...job, title: redactMoney(job.title), location: redactMoney(job.location), notes: redactMoney(job.notes), details: redactMoney(job.details) })
 const forViewer = (principal: Principal) => (job: Job) => (principal.roles.get(job.departmentKey) === 'viewer' ? redactJob(job) : job)
 
+const CREW_WORK: string[] = ['Repair', 'Installation']
+const askFor = (job: { service: Service; assignee: string; acculynxJobId?: string | null }): OpenDaysAsk => ({ service: job.service as OpenDaysAsk['service'], crew: job.assignee, acculynxId: job.acculynxJobId ?? null })
+const dayOf = (now: number, tz: string) => Temporal.Instant.fromEpochMilliseconds(now * 1000).toZonedDateTimeISO(tz).toPlainDate().toString()
+/** How many days of the crew's work to read: up to the last day Work Orders named, else the usual two weeks. */
+const searchSpan = (allowed: string[] | null, now: number) => (allowed?.length ? Math.min(90, Math.max(SEARCH_DAYS, Math.ceil((Date.parse(`${[...allowed].sort().at(-1)}T23:59:59Z`) / 1000 - now) / 86400))) : SEARCH_DAYS)
 async function board(url: URL, env: Env, principal: Principal) {
   const from = url.searchParams.get('from') ?? ''; const to = url.searchParams.get('to') ?? ''
   if (!DATE.test(from) || !DATE.test(to) || from > to) throw new ClientError('Pick a valid date range.')
@@ -342,10 +349,11 @@ async function board(url: URL, env: Env, principal: Principal) {
   const [rows, waiting, crews] = await Promise.all([store.scheduleBetween(env, departments, epoch(from), until), store.openRequests(env, departments), store.assignees(env)])
   if (rows.length > store.SCHEDULE_LIMIT) return error('Too many jobs to display. Select a shorter date range.', 422)
   const requests = waiting.map(store.jobFromRequest); const now = Math.floor(Date.now() / 1000); const busy = new Map<string, Promise<Busy[]>>()
-  for (const job of requests) {
-    if (!job.assignee) continue
-    const key = assigneeKey(job.assignee); if (!busy.has(key)) busy.set(key, store.busyTimes(env, job.assignee, now))
-    job.opening = nextOpening(await busy.get(key)!, job.minutes, now, tz)
+  const placed = requests.filter((job) => job.assignee); const crewWork = placed.filter((job) => CREW_WORK.includes(job.service)); const days = await openDays(env, crewWork.map(askFor), dayOf(now, tz))
+  for (const job of placed) {
+    const allowed = days[crewWork.indexOf(job)] ?? null; const beside = allowed && job.service === 'Repair' ? job.acculynxJobId ?? null : null; const span = searchSpan(allowed, now)
+    const key = JSON.stringify([assigneeKey(job.assignee), beside, span]); if (!busy.has(key)) busy.set(key, store.busyTimes(env, job.assignee, now, span, beside))
+    job.opening = nextOpening(await busy.get(key)!, job.minutes, now, tz, allowed)
   }
   const shown = forViewer(principal)
   // Proposals waiting in Work Orders: a badge on the live job, and a dashed "proposed" card where it would go.
@@ -362,7 +370,7 @@ async function crewDifferences(env: Env) {
     const lines = found.days.slice(0, 12).map((day) => `${shortDate(day.date)}: ${String(day.text).slice(0, 200)}`)
     return [...(lines.length ? [syncNote(`This calendar and the Crew app do not match: ${lines.join('; ')}${found.days.length > lines.length ? `; and ${found.days.length - lines.length} more` : ''}. The office has a task to correct it.`, 'operations')] : []),
       ...(old ? [syncNote('This calendar and the Crew app were not compared in the last two hours, so a difference may not show here.', 'operations')] : [])]
-  } catch (caught) { console.error('crew_differences_failed', String(caught).slice(0, 200)); return [] }
+  } catch (caught) { if (!notThere(caught)) console.error('crew_differences_failed', String(caught).slice(0, 200)); return [] }
 }
 
 async function proposalsFor(env: Env, principal: Principal) {
@@ -379,8 +387,10 @@ async function search(url: URL, env: Env, principal: Principal) {
 
 async function opening(url: URL, env: Env) {
   const assignee = (url.searchParams.get('assignee') ?? '').trim(); if (!assignee || assignee.length > 120) throw new ClientError('Pick who is going first.')
-  const now = Math.floor(Date.now() / 1000); const found: Opening | null = nextOpening(await store.busyTimes(env, assignee, now), wholeMinutes(Number(url.searchParams.get('minutes'))), now, timezone(env))
-  return json({ opening: found })
+  const minutes = wholeMinutes(Number(url.searchParams.get('minutes'))); const now = Math.floor(Date.now() / 1000); const tz = timezone(env); const service = url.searchParams.get('service') ?? ''; const acculynxJobId = url.searchParams.get('job')?.slice(0, 80) || null
+  const [allowed] = CREW_WORK.includes(service) ? await openDays(env, [askFor({ service: service as Service, assignee, acculynxJobId })], dayOf(now, tz)) : [null]
+  const found: Opening | null = nextOpening(await store.busyTimes(env, assignee, now, searchSpan(allowed, now), allowed && service === 'Repair' ? acculynxJobId : null), minutes, now, tz, allowed)
+  return json({ opening: found, ...(allowed ? { crewDays: true } : {}) })
 }
 
 async function activity(env: Env, principal: Principal) {

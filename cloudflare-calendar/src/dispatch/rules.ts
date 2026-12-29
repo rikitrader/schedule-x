@@ -68,12 +68,13 @@ export function guessService(text: string): Service {
   return 'Inspection'
 }
 
-/** Next working-day opening (no weekends, no federal holidays): 8 AM–5 PM, half-hour steps, 30 minutes clear on both sides, within 14 days, never in the past. Times are epoch seconds. */
-export function nextOpening(busy: Busy[], minutes: number, now: number, timezone: string): Opening | null {
+/** Next working-day opening (no weekends, no federal holidays): 8 AM–5 PM, half-hour steps, 30 minutes clear on both sides, within 14 days, never in the past. Times are epoch seconds.
+ *  `allowed`: the days Work Orders would take for this crew work; then only those count, however far they are. */
+export function nextOpening(busy: Busy[], minutes: number, now: number, timezone: string, allowed?: string[] | null): Opening | null {
   const gap = BUFFER_MINUTES * 60
   const today = Temporal.Instant.fromEpochMilliseconds(now * 1000).toZonedDateTimeISO(timezone).toPlainDate()
-  for (let offset = 0; offset < SEARCH_DAYS; offset += 1) {
-    const day = today.add({ days: offset }); if (!isWorkingDay(day.toString())) continue
+  const days = allowed ? [...allowed].sort().map((date) => Temporal.PlainDate.from(date)) : Array.from({ length: SEARCH_DAYS }, (_, offset) => today.add({ days: offset })).filter((day) => isWorkingDay(day.toString()))
+  for (const day of days) {
     const midnight = Math.floor(day.toZonedDateTime({ timeZone: timezone, plainTime: '08:00' }).epochMilliseconds / 1000) - DAY_START * 60
     for (let time = DAY_START; time + minutes <= DAY_END; time += 30) {
       const start = midnight + time * 60; const end = start + minutes * 60
@@ -88,9 +89,17 @@ export const nameKey = (name: string) => name.toLowerCase().replace(/[^\p{L}\p{N
 /** Street line of an address, or '' when there is no house number to compare. */
 export function streetKey(location: string) { const street = location.split(',')[0].toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim(); return /^\d+ \p{L}/u.test(street) ? street : '' }
 
+/** Spanish letters without their accent, written as one character or as a letter plus a mark ("José", "JOSÉ", "Jose\u0301"). Used
+ *  one by one, here and in store.ASSIGNEE_SQL, so both sides always say the same. */
+export const NAME_LETTERS: Array<[string, string]> = [...[...'áÁéÉíÍóÓúÚüÜñÑ'].map((c, i): [string, string] => [c, 'aaeeiioouuuunn'[i]]), ['\u0301', ''], ['\u0303', ''], ['\u0308', '']]
 /** One crew or person, however it was typed: "crew a", " Crew  A " and "Crew A" are the same assignee. ASCII-only
  *  lowercasing so it matches SQLite's lower() in the clash check (see store.ASSIGNEE_SQL). */
-export const assigneeKey = (name: string) => name.trim().replace(/\s+/gu, ' ').replace(/[A-Z]/gu, (c) => c.toLowerCase())
+export const assigneeKey = (name: string) => NAME_LETTERS.reduce((out, [from, to]) => out.replaceAll(from, to), name).trim().replace(/\s+/gu, ' ').replace(/[A-Z]/gu, (c) => c.toLowerCase())
+/** "Crew A, Crew B" is two crews. "Smith Roofing, Inc." is one. */
+export function crewsIn(assignee: string) {
+  const names = assignee.split(/[,;+]/u).map(cleanAssignee).filter((name) => name && !/^(?:inc|llc|corp|co|ltd)\.?$/iu.test(name)); const seen = new Set<string>()
+  return (names.length ? names : [cleanAssignee(assignee)]).filter((name) => { const key = assigneeKey(name); return !seen.has(key) && seen.add(key) })
+}
 /** How an assignee is stored: trimmed, single spaces, case kept. */
 export const cleanAssignee = (name: string) => name.trim().replace(/\s+/gu, ' ')
 

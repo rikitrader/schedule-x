@@ -112,12 +112,25 @@ export async function askWorkOrders(env: Env, request: ScheduleRequest): Promise
 /** Work Orders' day rule for a repair. `reason`: a written reason (an emergency) would let it wait for an owner. */
 export type RepairDays = { ok: true; repairsPerDay: number } | { ok: false; message: string; reason?: boolean }
 /** null = no answer (or a Work Orders without the rule): the board keeps its own, stricter behaviour of one job a day and a reason for a Saturday. */
-export async function repairDays(env: Env, ask: { acculynxId: string | null; crew: string; date: string; days: number; reason: string | null; from: string | null }): Promise<RepairDays | null> {
+export async function repairDays(env: Env, ask: { /** An installation is asked about only to learn the limit. */ service: 'Repair' | 'Installation'; acculynxId: string | null; crew: string; date: string; days: number; reason: string | null; from: string | null }): Promise<RepairDays | null> {
   try {
     const answer = await env.WORKORDERS?.repairDays?.(ask)
     if (answer?.ok === true && Number.isInteger(answer.repairsPerDay) && answer.repairsPerDay > 0) return answer
     return answer?.ok === false && typeof answer.message === 'string' ? { ok: false, message: answer.message.slice(0, 300), reason: answer.reason === true } : null
-  } catch (caught) { console.error('repair_days_failed', String(caught).slice(0, 200)); return null }
+  } catch (caught) { if (!notThere(caught)) console.error('repair_days_failed', String(caught).slice(0, 200)); return null }
+}
+/** A Work Orders without that method yet (this board is released first). Nothing is wrong, so nothing is logged. */
+export const notThere = (caught: unknown) => /does not implement the method|is not a function/iu.test(String(caught))
+
+/** For each crew job, the days in the next weeks Work Orders would take it (start date, repair days, what the crew has). null = no answer: the
+ *  next opening is looked for as before. One call for all of them. */
+export type OpenDaysAsk = { service: 'Repair' | 'Installation'; crew: string; acculynxId: string | null }
+export async function openDays(env: Env, asks: OpenDaysAsk[], from: string): Promise<Array<string[] | null>> {
+  const none = asks.map(() => null); if (!asks.length || !approvalOn(env)) return none
+  try {
+    const answer = await env.WORKORDERS?.openDays?.({ from, asks: asks.slice(0, 100) })
+    return Array.isArray(answer?.days) ? asks.map((_, i) => { const days = answer.days[i]; return Array.isArray(days) ? days.filter((day) => /^\d{4}-\d{2}-\d{2}$/u.test(day)) : null }) : none
+  } catch (caught) { if (!notThere(caught)) console.error('open_days_failed', String(caught).slice(0, 200)); return none }
 }
 
 export type LogEntry = { source: string; sourceRef?: string | null; kind?: string | null; eventId?: string | null; requester: string; original?: unknown; proposed?: unknown; reason?: string | null; result: string; requestId?: string | null; message?: string | null }

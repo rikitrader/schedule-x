@@ -38,8 +38,8 @@ describe('the board asks Work Orders about a repair day', () => {
     expect((await w.ask('1', WED)).body).toEqual({ error: 'Repairs go Wednesday to Saturday.' }); expect(w.requests).toEqual([])
     expect((await w.ask('1', MON, { offDay: { reason: 'Active leak' } })).status).toBe(202); expect(w.requests[0].offDayReason).toBe('Active leak')
   })
-  it('an installation is not asked about and keeps its Saturday reason', async () => {
-    const w = world(two); const sat = await w.ask('1', SAT, { service: 'Installation' }); expect(sat.body.offDay).toBe('Saturday'); expect(w.asks).toEqual([])
+  it('an installation is asked about only for the limit and keeps its Saturday reason', async () => {
+    const w = world(two); const sat = await w.ask('1', SAT, { service: 'Installation' }); expect(sat.body.offDay).toBe('Saturday'); expect(w.asks).toMatchObject([{ service: 'Installation' }])
     expect((await w.ask('1', SAT, { service: 'Installation', offDay: { reason: 'Storm' } })).status).toBe(202)
   })
   it('a new crew on the same day is asked about too', async () => {
@@ -89,6 +89,94 @@ describe('the count is made by the write itself', () => {
   it('a repair moves inside its own booking, and a canceled one leaves its place', async () => {
     const w = world(two); await w.mail('1', WED); await w.mail('2', WED); expect(await w.mail('2', THU)).toMatchObject({ ok: true, moved: true, when: expect.stringContaining('all day') })
     expect(w.booked(WED)).toBe(1); expect(await w.mail('3', WED)).toMatchObject({ ok: true })
+  })
+})
+
+describe('an installation and a repair never share a day once Work Orders sends the limit', () => {
+  const at = (time: number, minutes = 60) => ({ allDay: false, time, minutes })
+  it.each([['timed, timed', at(480), at(840)], ['timed, all day', at(480), {}], ['all day, timed', {}, at(840)], ['all day, all day', {}, {}]])('%s, in either order', async (_, repair, install) => {
+    for (const first of ['Repair', 'Installation']) {
+      const w = world(two); const put = (service: string) => w.mail(service === 'Repair' ? '1' : '2', WED, { service, ...(service === 'Repair' ? repair : install) })
+      expect(await put(first)).toMatchObject({ ok: true }); const late = await put(first === 'Repair' ? 'Installation' : 'Repair'); expect(late).toMatchObject({ ok: false }); expect(w.booked(WED)).toBe(1)
+    }
+  })
+  it('says why, on the board and when it is accepted; the next day and another crew are free; without the limit hours decide as before', async () => {
+    const w = world(two); const late = { service: 'Installation', timing: { date: WED, time: 840, minutes: 60 } }
+    await w.ask('9', WED, late); await w.mail('1', WED, at(480)); expect(await w.apply(1, 2)).toMatchObject({ ok: false, error: expect.stringContaining('Crew A has a repair on Mar 3') })
+    expect((await w.ask('8', WED, late)).body.error).toContain("an installation can't go on the same day")
+    expect(await w.mail('2', THU, { service: 'Installation' })).toMatchObject({ ok: true }); expect(await w.mail('3', WED, { service: 'Installation', assignee: 'Crew B' })).toMatchObject({ ok: true })
+    const v = world(); await v.mail('1', WED, { ...at(480), repairsPerDay: undefined }); expect(await v.mail('2', WED, { ...at(840), service: 'Installation', repairsPerDay: undefined })).toMatchObject({ ok: true })
+  })
+  it('several installation days: any one with a repair refuses all', async () => { const w = world(two); await w.mail('1', THU, at(480)); expect(await w.mail('2', WED, { service: 'Installation', days: 3 })).toMatchObject({ ok: false, error: expect.stringContaining('Crew A') }); expect(w.booked(WED)).toBe(0) })
+})
+
+describe('who the crew is', () => {
+  it('one crew spelled several ways is one crew', async () => {
+    for (const names of [['Cuadrilla José', 'Cuadrilla JOSÉ', 'cuadrilla  Jose\u0301'], ['CUADRILLA JOSE\u0301', 'Cuadrilla José', 'Cuadrilla JOSÉ'], ['Peña', 'PEN\u0303A', 'peÑa']]) {
+      const w = world(two); for (const i of [0, 1]) expect(await w.mail(String(i), WED, { assignee: names[i] })).toMatchObject({ ok: true })
+      expect(await w.mail('2', WED, { assignee: names[2] })).toMatchObject({ ok: false, error: expect.stringContaining('full on') })
+      const v = world(); await v.mail('0', WED, { assignee: names[0], repairsPerDay: undefined }); expect(await v.mail('1', WED, { assignee: names[1], repairsPerDay: undefined })).toMatchObject({ ok: false })
+    }
+  })
+  it('"Crew A, Crew B" counts for each of them, there already or being booked', async () => {
+    for (const both of ['Crew A, Crew B', 'crew b;Crew A', 'Crew A + Crew B']) {
+      const w = world(two); await w.mail('1', WED, { assignee: both }); await w.mail('2', WED, { assignee: 'Crew B' }); expect(await w.mail('3', WED, { assignee: 'Crew A' })).toMatchObject({ ok: true })
+      for (const assignee of ['Crew A', 'Crew B', both]) expect(await w.mail('4', WED, { assignee })).toMatchObject({ ok: false, error: expect.stringMatching(/Crew [AB] is full/iu) })
+      const v = world(two); await v.mail('1', WED, { service: 'Installation', assignee: 'Crew B' }); expect(await v.mail('2', WED, { assignee: both })).toMatchObject({ ok: false }); expect(await v.mail('3', WED, { assignee: 'Crew A' })).toMatchObject({ ok: true })
+    }
+  })
+  it('a company name with a comma is one crew, and part of a name is not a crew', async () => {
+    const w = world(two); await w.mail('1', WED, { service: 'Installation', assignee: 'Oak Roofing, Inc.' }); expect(await w.mail('2', WED, { assignee: 'Elm Roofing, Inc.' })).toMatchObject({ ok: true }); expect(await w.mail('3', WED, { assignee: 'Oak' })).toMatchObject({ ok: true })
+    expect(await w.mail('4', WED, { assignee: 'Oak Roofing, Inc.' })).toMatchObject({ ok: false })
+  })
+})
+
+describe('two repairs with a start time', () => {
+  const at = (time: number, minutes: number) => ({ allDay: false, time, minutes })
+  it.each([
+    ['written lengths that meet', at(480, 120), at(540, 120), false], ['one after the other, no gap', at(480, 120), at(600, 120), true],
+    ['a length nobody wrote does not block', at(480, 60), at(510, 60), true], ['nor do the 4 or 8 hours Work Orders fills in', at(420, 480), at(600, 240), true],
+    ['a start inside a written length', at(480, 180), at(540, 60), false], ['the same start', at(480, 60), at(480, 60), false], ['only one has a start time', at(480, 240), {}, true],
+  ])('%s', async (_, a, b, ok) => { for (const [x, y] of [[a, b], [b, a]]) { const w = world(two); await w.mail('1', WED, x); expect(await w.mail('2', WED, y)).toMatchObject(ok ? { ok: true } : { ok: false, error: expect.stringContaining('leave the start time blank') }) } })
+})
+
+it('a canceled repair comes back without giving its date again when the day has room, and not when it is full', async () => {
+  for (const others of [['2'], ['2', '3']]) {
+    const w = world(two); await w.mail('1', WED); const id = (rows(w.on, 'SELECT id FROM dispatch_schedule')[0] as any).id; w.on.CALENDAR_DB.raw.prepare("UPDATE dispatch_jobs SET status='Canceled'").run(); for (const n of others) await w.mail(n, WED)
+    const back = await as(w.on, 'office')('PUT', `/api/dispatch/jobs/${id}`, { status: 'Scheduled', reason: 'Customer is back' })
+    expect(w.asks.at(-1)).toMatchObject({ service: 'Repair', date: WED, days: 1, from: null })
+    if (others.length === 1) { expect(back.status).toBe(202); expect(w.requests).toMatchObject([{ date: WED }]) } else expect(back.body.error).toContain('full on')
+  }
+})
+
+describe('the next opening', () => {
+  const MONDAY = Date.parse('2027-03-01T07:00:00-08:00'); afterEach(() => { vi.useRealTimers() })
+  const at = (when: number) => vi.useFakeTimers({ now: when, toFake: ['Date'] })
+  const find = async (w: ReturnType<typeof world>, q: string) => (await as(w.on, 'office')('GET', `/api/dispatch/opening?assignee=Crew%20A&minutes=60&${q}`)).body
+  it('takes only days Work Orders would take, and what the board itself has', async () => {
+    at(MONDAY); const seen: any[] = []; const w = world(two, { openDays: async (a: any) => { seen.push(a); return { days: a.asks.map((x: any) => (x.service === 'Repair' ? [THU, WED, '2027-02-26'] : ['2027-03-02'])) } } })
+    expect(await find(w, 'service=Repair&job=acx-9')).toEqual({ opening: { date: WED, time: 480 }, crewDays: true }); expect(seen).toEqual([{ from: '2027-03-01', asks: [{ service: 'Repair', crew: 'Crew A', acculynxId: 'acx-9' }] }])
+    expect((await find(w, 'service=Installation')).opening.date).toBe('2027-03-02'); expect((await find(w, 'service=Inspection')).opening.date).toBe('2027-03-01'); expect(seen).toHaveLength(2)
+    await w.mail('1', WED); expect((await find(w, 'service=Repair&job=acx-9')).opening.date).toBe(WED); expect((await find(w, 'service=Repair')).opening.date).toBe(THU)
+    await w.mail('2', WED, { service: 'Inspection' }); expect(await w.mail('3', WED, { service: 'Inspection', assignee: 'Crew A' })).toMatchObject({ ok: false })
+  })
+  it('looks as far as Work Orders does (the week of January 4: nothing before the start date), and says when there is none', async () => {
+    at(Date.parse('2027-01-04T09:00:00-08:00')); const w = world(two, { openDays: async () => ({ days: [['2027-01-28', '2027-01-29']] }) }); await w.mail('1', '2027-01-28', { service: 'Installation' })
+    expect((await find(w, 'service=Repair&job=acx-9')).opening).toEqual({ date: '2027-01-29', time: 480 })
+    expect(await find(world(two, { openDays: async () => ({ days: [[]] }) }), 'service=Repair')).toEqual({ opening: null, crewDays: true })
+  })
+  it('without an answer it looks as before, and a Work Orders without these methods is not an error', async () => {
+    at(MONDAY); const log = vi.spyOn(console, 'error').mockImplementation(() => {}); const rpc = (name: string) => async () => { throw new TypeError(`The RPC receiver does not implement the method "${name}".`) }
+    const old = world(undefined, { openDays: rpc('openDays'), repairDays: rpc('repairDays'), crewDifferences: rpc('crewDifferences') })
+    expect(await find(old, 'service=Repair')).toEqual({ opening: { date: '2027-03-01', time: 480 } }); await old.ask('1', WED); expect((await as(old.on, 'office')('GET', `/api/dispatch/board?from=${WED}&to=${THU}`)).status).toBe(200); expect(log).not.toHaveBeenCalled()
+    for (const openDays of [async () => { throw new Error('down') }, async () => null, async () => ({ days: [] }), async () => ({ days: 'x' })]) expect((await find(world(two, { openDays }), 'service=Repair')).opening.date).toBe('2027-03-01')
+    expect(log).toHaveBeenCalledTimes(1); log.mockRestore()
+  })
+  it('jobs that wait for a date are asked about in one call', async () => {
+    at(MONDAY); const seen: any[] = []; const w = world(two, { openDays: async (a: any) => { seen.push(a); return { days: a.asks.map((x: any) => (x.service === 'Repair' ? [SAT] : [THU])) } } }); await w.mail('7', SAT)
+    for (const [n, o] of [['1', {}], ['2', { service: 'Installation' }], ['3', { service: 'Inspection' }], ['4', { assignee: '' }]] as const) expect((await w.ask(n, WED, { timing: null, ...o })).status).toBeLessThan(300)
+    const { requests } = (await as(w.on, 'office')('GET', `/api/dispatch/board?from=${WED}&to=${THU}`)).body; const by = Object.fromEntries(requests.map((r: any) => [r.title, r.opening?.date ?? null]))
+    expect(by).toEqual({ 'Job 1': SAT, 'Job 2': THU, 'Job 3': '2027-03-01', 'Job 4': null }); expect(seen).toHaveLength(1); expect(seen[0].asks).toHaveLength(2)
   })
 })
 
