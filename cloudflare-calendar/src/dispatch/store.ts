@@ -110,17 +110,21 @@ type Condition = { sql: string; values: unknown[] }
 export const ALWAYS: Condition = { sql: '1=1', values: [] }
 /** The view's assignee as an assigneeKey(): trimmed, runs of spaces folded, ASCII lowercase. */
 export const ASSIGNEE_SQL = "lower(replace(replace(replace(trim(s.assignee), '    ', ' '), '  ', ' '), '  ', ' '))"
-const overlap = (env: Env, id: string, assignee: string, slot: { startTs: number; endTs: number }): Condition => ({
-  sql: `SELECT %s FROM dispatch_schedule s WHERE s.workspace_id=? AND s.id<>? AND ${ASSIGNEE_SQL}=? AND s.status<>'Canceled' AND s.start_at>=? AND s.start_ts<? AND s.end_ts>?`,
-  values: [employeeWorkspace(env), id, assigneeKey(assignee), isoDay(slot.startTs - LOOKBACK), slot.endTs + BUFFER_MINUTES * 60, slot.startTs - BUFFER_MINUTES * 60],
-})
-export function slotFree(env: Env, id: string, assignee: string, slot: { startTs: number; endTs: number } | null): Condition {
+// The travel gap is between two timed jobs. An all-day entry ends at midnight, so the next morning is free for the same crew.
+const overlap = (env: Env, id: string, assignee: string, slot: { startTs: number; endTs: number; allDay?: boolean }): Condition => {
+ const gap = slot.allDay ? '0' : `(CASE WHEN s.is_all_day=1 THEN 0 ELSE ${BUFFER_MINUTES * 60} END)`
+ return {
+  sql: `SELECT %s FROM dispatch_schedule s WHERE s.workspace_id=? AND s.id<>? AND ${ASSIGNEE_SQL}=? AND s.status<>'Canceled' AND s.start_at>=? AND s.start_ts<?+${gap} AND s.end_ts>?-${gap}`,
+  values: [employeeWorkspace(env), id, assigneeKey(assignee), isoDay(slot.startTs - LOOKBACK), slot.endTs, slot.startTs],
+ }
+}
+export function slotFree(env: Env, id: string, assignee: string, slot: { startTs: number; endTs: number; allDay?: boolean } | null): Condition {
   if (!slot || !assigneeKey(assignee)) return ALWAYS
   const clash = overlap(env, id, assignee, slot); return { sql: `NOT EXISTS (${clash.sql.replace('%s', '1')})`, values: clash.values }
 }
 
 /** Why a save was refused; a job in a department the caller cannot see stays anonymous. */
-export async function clashMessage(env: Env, id: string, assignee: string, slot: { startTs: number; endTs: number }, visible: (department: string) => boolean) {
+export async function clashMessage(env: Env, id: string, assignee: string, slot: { startTs: number; endTs: number; allDay?: boolean }, visible: (department: string) => boolean) {
   const clash = overlap(env, id, assignee, slot)
   const row = await env.CALENDAR_DB.prepare(`${clash.sql.replace('%s', '*')} ORDER BY s.start_ts LIMIT 1`).bind(...clash.values).first<ScheduleRow>(); if (!row) return null
   const job = jobFromRow(row, timezone(env)); const when = job.allDay ? `all day ${shortDate(job.date)}` : `${shortDate(job.date)}, ${clock(job.time)} to ${clock((job.time + job.minutes) % 1440)}`
@@ -150,12 +154,15 @@ export async function saveRequest(env: Env, job: Saved, now: string, replaces?: 
   ]))
 }
 
+/** The first revision of an entry. An id can come back (a date cleared and given again, a visit deleted and synced again) and the CRM
+ *  ignores a revision below the last one it saw, then deletes the entry: so it starts from the clock (seconds of 2026 on), never at 1. */
+export const firstRevision = (now: string) => Math.max(1, Math.floor((Date.parse(now) - Date.UTC(2026, 0, 1)) / 1000))
 /** The statements of a new booking; the first (the event) runs only when `free` holds, the rest only if it ran. */
 export function createStatements(env: Env, job: Saved, slot: Slot, free: Condition, now: string) {
-  const workspaceId = employeeWorkspace(env); const done = written(env, job.id, 1, now)
-  const event = { id: job.id, workspaceId, departmentKey: job.departmentKey, title: job.title, start: slot.start, end: slot.end, isAllDay: Boolean(slot.allDay), calendarId: 'team', description: job.description, location: job.location, source: 'calendar', revision: 1, createdAt: now, updatedAt: now }
+  const workspaceId = employeeWorkspace(env); const revision = firstRevision(now); const done = written(env, job.id, revision, now)
+  const event = { id: job.id, workspaceId, departmentKey: job.departmentKey, title: job.title, start: slot.start, end: slot.end, isAllDay: Boolean(slot.allDay), calendarId: 'team', description: job.description, location: job.location, source: 'calendar', revision, createdAt: now, updatedAt: now }
   return [
-    env.CALENDAR_DB.prepare(`INSERT INTO calendar_events (workspace_id,id,title,start_at,end_at,is_all_day,calendar_id,description,location,source,revision,created_at,updated_at,department_key) SELECT ?,?,?,?,?,?,'team',?,?,'calendar',1,?,?,? WHERE ${free.sql}`).bind(workspaceId, job.id, job.title, slot.start, slot.end, slot.allDay ? 1 : 0, job.description, job.location, now, now, job.departmentKey, ...free.values),
+    env.CALENDAR_DB.prepare(`INSERT INTO calendar_events (workspace_id,id,title,start_at,end_at,is_all_day,calendar_id,description,location,source,revision,created_at,updated_at,department_key) SELECT ?,?,?,?,?,?,'team',?,?,'calendar',?,?,?,? WHERE ${free.sql}`).bind(workspaceId, job.id, job.title, slot.start, slot.end, slot.allDay ? 1 : 0, job.description, job.location, revision, now, now, job.departmentKey, ...free.values),
     outboxWhen(env, job.id, 'calendar.event.created', event, now, done), metaStatement(env, job, false, now, done),
   ]
 }

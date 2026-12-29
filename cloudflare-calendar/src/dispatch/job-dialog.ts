@@ -8,6 +8,7 @@ export type Prefill = Partial<Pick<Job, 'title' | 'location' | 'service' | 'urge
 const NEXT: Partial<Record<Status, { to: Status; label: string }>> = {
   Scheduled: { to: 'Confirmed', label: 'Confirm with customer' }, Confirmed: { to: 'En route', label: 'Start driving' }, 'En route': { to: 'On site', label: 'Check in on site' }, 'On site': { to: 'Complete', label: 'Mark complete' },
 }
+const NEEDS_JOB = ['Installation', 'Repair']
 const options = (values: Array<[string, string]>, selected: string) => values.map(([value, label]) => `<option value="${esc(value)}"${value === selected ? ' selected' : ''}>${esc(label)}</option>`).join('')
 const same = (values: readonly string[]): Array<[string, string]> => values.map((value) => [value, value])
 const toTime = (minutes: number) => `${String(Math.floor(minutes / 60)).padStart(2, '0')}:${String(minutes % 60).padStart(2, '0')}`
@@ -24,12 +25,12 @@ export function updateText(job: { service: string; location: string; status: str
 export function jobDialog(ctx: DialogContext, job: Job | null, prefill: Prefill = {}) {
   const writable = ctx.departments.filter((d) => ctx.canEdit(d.key)); const department = job?.departmentKey ?? (writable.find((d) => d.key === 'operations') ?? writable[0])?.key ?? ''
   const edit = job ? ctx.canEdit(job.departmentKey) : true; const lead = job ? ctx.canLead(job.departmentKey) : false
-  const value = { title: '', location: '', service: 'Inspection' as Job['service'], urgent: false, notes: '', assignee: '', date: '', time: 540, ...(job ?? {}), ...prefill }
+  const value = { title: '', location: '', service: '' as Job['service'] | '', urgent: false, notes: '', assignee: '', date: '', time: 540, ...(job ?? {}), ...prefill }
   const noTime = Boolean(job?.allDay && prefill.time === undefined); const minutes = job && !job.allDay ? job.minutes : job ? '' : 60
   const status = prefill.date && job?.request ? 'Scheduled' : job?.status ?? 'Scheduled'
   const next = job && !job.request && edit ? NEXT[job.status] : undefined
   const chat = job?.notes.match(/https:\/\/chat\.wcpr\.pro\/[\w/-]+/u)?.[0] ?? ''
-  const phone = job ? phoneIn(`${job.notes}\n${job.details}`) : ''; const spoken = job?.allDay ? `All day ${shortDate(job.date)}${job.lastDate > job.date ? ` to ${shortDate(job.lastDate)}` : ''}. To give it a time, fill in start and minutes.` : ''
+  const phone = job ? phoneIn(`${job.notes}\n${job.details}`) : ''; const spoken = job?.allDay ? `All day ${shortDate(job.date)}${job.lastDate > job.date ? ` to ${shortDate(job.lastDate)}` : ''}. To give one day a time, leave the last day blank and fill in start and minutes.` : ''
   const crews = [...new Set([...ctx.crews, ...(value.assignee ? [value.assignee] : [])])]
   const root = openPanel(!job ? (prefill.date === '' ? 'New request' : 'New job') : prefill.date ? 'Review proposed slot' : job.request ? 'Request details' : 'Job details', `
     ${job ? `<div class="quick">${phone ? `<a class="button" href="tel:${phone}">Call</a>` : ''}${job.location ? `<a class="button" target="_blank" rel="noopener" href="https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(job.location)}">${icon('pin')} Directions</a>` : ''}${chat ? `<a class="button" target="_blank" rel="noopener" href="${esc(chat)}">Open chat</a>` : ''}${next ? `<button type="button" class="primary" id="next-step">${next.label}</button>` : ''}</div>` : ''}
@@ -38,9 +39,11 @@ export function jobDialog(ctx: DialogContext, job: Job | null, prefill: Prefill 
     <form id="job-form" novalidate><fieldset${edit ? '' : ' disabled'}>
       <label>Job or customer<input name="title" maxlength="200" autocomplete="off" value="${esc(value.title)}"></label>
       <label>City or address<input name="location" maxlength="300" autocomplete="off" value="${esc(value.location)}"></label>
-      <div class="pair"><label>Service<select name="service">${options(same(SERVICES), value.service)}</select></label><label>Assigned to<select name="assignee">${options([['', 'Nobody yet'], ...same(crews)], value.assignee)}</select></label></div>
+      <div class="pair"><label>Service<select name="service">${options([...(value.service ? [] : [['', 'Choose…'] as [string, string]]), ...same(SERVICES)], value.service)}</select></label><label>Assigned to<select name="assignee">${options([['', 'Nobody yet'], ...same(crews)], value.assignee)}</select></label></div>
       ${job?.serviceGuessed ? '<p class="hint">AccuLynx does not send a service, so this one is read from the notes. Saving settles it.</p>' : ''}
-      <label>Date <span class="muted">(leave blank for a request)</span><input name="date" type="date" value="${value.date}"></label>
+      <label id="job-number"${NEEDS_JOB.includes(value.service) ? '' : ' hidden'}>AccuLynx job number <span class="muted">${job?.acculynxJobId ? '(already linked, leave blank to keep it)' : '(crew work needs it for approval)'}</span><input name="jobNumber" inputmode="numeric" maxlength="12" autocomplete="off"></label>
+      <div class="pair"><label>First day <span class="muted">(blank = request)</span><input name="date" type="date" value="${value.date}"></label><label>Last day <span class="muted">(blank = one day)</span><input name="lastDate" type="date" value="${job?.allDay && prefill.date === undefined && job.lastDate > job.date ? job.lastDate : ''}"></label></div>
+      <p class="hint" id="days-hint" hidden></p>
       <div class="pair"><label>Start, Pacific time<input name="time" type="time" value="${noTime ? '' : toTime(value.time)}"></label><label>Minutes<input name="minutes" type="number" inputmode="numeric" min="15" max="720" step="15" value="${minutes}"></label></div>
       ${spoken ? `<p class="hint">${spoken}</p>` : ''}
       <button type="button" class="link" id="find-opening">Find this crew's next opening</button>
@@ -54,7 +57,7 @@ export function jobDialog(ctx: DialogContext, job: Job | null, prefill: Prefill 
     <div id="draft-box" class="draft" hidden></div>
     <div class="actions">${edit ? `<button class="primary" id="save">${job ? 'Save' : 'Add'}</button>` : '<p class="hint">You can look at this department but not change it.</p>'}<button type="button" id="draft">Draft update</button>${job && edit && !job.fromAccuLynx && !job.id.startsWith('mail-') ? '<button type="button" class="danger" id="delete">Delete</button>' : ''}</div></form>`)
   const form = root.querySelector<HTMLFormElement>('#job-form')!; const field = <T extends HTMLInputElement>(name: string) => form.elements.namedItem(name) as T
-  const started = { date: value.date, time: field('time').value, minutes: field('minutes').value }
+  const started = { date: value.date, time: field('time').value, minutes: field('minutes').value, last: field('lastDate').value }
   const on = (selector: string, run: () => unknown) => root.querySelector(selector)?.addEventListener('click', run)
   // The version this dialog last saw; its own closeout and next-step saves move it forward.
   let version = job?.version
@@ -92,34 +95,53 @@ export function jobDialog(ctx: DialogContext, job: Job | null, prefill: Prefill 
     }
   }
   async function submit(allowDuplicate = false) {
-    const date = field('date').value; const time = fromTime(field('time').value); const length = Number(field('minutes').value)
+    const date = field('date').value; const last = field('lastDate').value; const time = fromTime(field('time').value); const length = Number(field('minutes').value)
     const body: Record<string, unknown> = { title: field('title').value.trim(), location: field('location').value, service: field('service').value, assignee: field('assignee').value, status: field('status').value, departmentKey: field('departmentKey').value, urgent: field('urgent').checked, notes: field('notes').value }
     if (!body.title) return panelError('Add the job or customer name.')
-    const moved = !job || prefill.date !== undefined || date !== started.date || field('time').value !== started.time || field('minutes').value !== started.minutes
+    if (!body.service) return panelError('Choose the service.') // no default: a tear-off left on Inspection would skip the approval
+    const moved = !job || prefill.date !== undefined || date !== started.date || field('time').value !== started.time || field('minutes').value !== started.minutes || last !== started.last
+    if (last && !date) return panelError('Pick the first day too.')
+    if (last && last < date) return panelError('The last day is before the first day.')
     if (!date) { body.timing = null; if (length) body.minutes = length }
+    else if (moved && (last > date || (noTime && time === null))) body.timing = { date, lastDate: last || date, time: null }
     else if (moved) {
       if (time === null) return panelError('Pick a start time.'); if (!Number.isInteger(length) || length < 15 || length > 720) return panelError('Minutes must be between 15 and 720.')
       body.timing = { date, time, minutes: length }
     }
+    const jobNumber = field('jobNumber').value.trim(); if (jobNumber && NEEDS_JOB.includes(String(body.service))) body.jobNumber = jobNumber
     if (allowDuplicate) body.allowDuplicate = true
     if (version) body.baseVersion = version // refused (409) if someone saved this job since it was opened
     const result = await send(job ? 'PUT' : 'POST', job ? `/jobs/${encodeURIComponent(job.id)}` : '/jobs', body, job ? 'Saved.' : date ? 'Job added.' : 'Request added.')
     if (result) { closePanel(); ctx.onSaved(result.job) }
   }
+  // Several days = one all-day entry; moving the first day moves the last one with it.
+  const day = (value: string) => Date.parse(`${value}T12:00:00Z`); let first = field('date').value
+  const several = () => { const from = field('date').value; const to = field('lastDate').value; const many = Boolean(from && to > from); const hint = root.querySelector<HTMLElement>('#days-hint')!; hint.hidden = !many; if (many) hint.textContent = `All day, ${Math.round((day(to) - day(from)) / 86_400_000) + 1} days in a row: ${shortDate(from)} to ${shortDate(to)}. The start time is not used; the crew app shows 7:00 AM.`; field('time').disabled = field('minutes').disabled = many; field('time').closest<HTMLElement>('.pair')!.style.display = many ? 'none' : '' }
+  field('date').addEventListener('change', () => { const to = field('lastDate').value; const from = field('date').value; if (first && from && to > first) field('lastDate').value = new Date(day(to) + day(from) - day(first)).toISOString().slice(0, 10); first = from; several() })
+  field('lastDate').addEventListener('change', several); several()
+  field('service').addEventListener('change', () => { root.querySelector<HTMLElement>('#job-number')!.hidden = !NEEDS_JOB.includes(field('service').value) })
   form.onsubmit = (event) => { event.preventDefault(); void submit() }
-  on('#next-step', async () => { const result = await send('PUT', `/jobs/${encodeURIComponent(job!.id)}`, { status: next!.to }, `${job!.title}: ${next!.to}`); if (result?.job) { ctx.onSaved(result.job); jobDialog(ctx, result.job) } })
-  root.querySelectorAll<HTMLInputElement>('[data-closeout]').forEach((box) => { box.onchange = async () => { const result = await send('PUT', `/jobs/${encodeURIComponent(job!.id)}`, { closeout: { [box.dataset.closeout!]: box.checked } }, 'Closeout updated.'); if (result) ctx.onSaved(result.job); else box.checked = !box.checked } })
+  // Closeout ticks save by themselves; everything else typed here waits for Save.
+  const typed = () => JSON.stringify([...root.querySelectorAll<HTMLInputElement>('input:not([data-closeout]),select,textarea')].map((input) => (input.type === 'checkbox' ? input.checked : input.value))); const opened = typed()
+  on('#next-step', async () => {
+    if (prefill.date !== undefined || typed() !== opened) return panelError('Save your changes first. This button saves only the status.')
+    const result = await send('PUT', `/jobs/${encodeURIComponent(job!.id)}`, { status: next!.to, ...(version ? { baseVersion: version } : {}) }, `${job!.title}: ${next!.to}`); if (result?.job) { ctx.onSaved(result.job); jobDialog(ctx, result.job) }
+  })
+  root.querySelectorAll<HTMLInputElement>('[data-closeout]').forEach((box) => { box.onchange = async () => { const result = await send('PUT', `/jobs/${encodeURIComponent(job!.id)}`, { closeout: { [box.dataset.closeout!]: box.checked }, ...(version ? { baseVersion: version } : {}) }, 'Closeout updated.'); if (result) ctx.onSaved(result.job); else box.checked = !box.checked } })
   on('#find-opening', async () => {
     const who = field('assignee').value; if (!who) return panelError('Pick who is going first.')
     const length = Number(field('minutes').value) || 60; panelError('')
     try {
       const { opening } = await api<{ opening: Opening | null }>(`/api/dispatch/opening?assignee=${encodeURIComponent(who)}&minutes=${length}`)
       if (!opening) return panelError(`${who} has no ${length}-minute opening in the next 14 days.`)
-      field('date').value = opening.date; field('time').value = toTime(opening.time); field('minutes').value = String(length); toast(`${who} is open ${shortDate(opening.date)} at ${clock(opening.time)}.`)
+      field('date').value = first = opening.date; field('lastDate').value = ''; several(); field('time').value = toTime(opening.time); field('minutes').value = String(length); toast(`${who} is open ${shortDate(opening.date)} at ${clock(opening.time)}.`)
     } catch (caught) { panelError((caught as Error).message) }
   })
   on('#draft', () => {
-    const message = updateText({ service: field('service').value, location: field('location').value, status: field('status').value, date: field('date').value, time: fromTime(field('time').value) }); const box = root.querySelector<HTMLElement>('#draft-box')!
+    // Only the saved date is a date: not the one typed in the form, nor one still waiting for approval.
+    if (!job || job.request) return panelError('Save the job with a date first.')
+    if (job.pending?.length) return panelError('A change of this date is waiting for approval. Tell the customer once it is approved.')
+    const message = updateText({ service: job.service, location: job.location, status: job.status, date: job.date, time: job.time }); const box = root.querySelector<HTMLElement>('#draft-box')!
     box.hidden = false; box.innerHTML = `<b>Customer update</b><p>${esc(message)}</p><small class="muted">Nothing is sent from here. Read it, then send it yourself.</small><span class="choice"><button type="button">Copy</button>${phone ? `<a class="button" href="sms:${phone}?&body=${encodeURIComponent(message)}">Open in Messages</a>` : ''}</span>`
     box.querySelector('button')!.onclick = () => navigator.clipboard.writeText(message).then(() => toast('Copied.'), () => panelError('Could not copy. Select the text instead.')); box.scrollIntoView({ block: 'nearest' })
   })

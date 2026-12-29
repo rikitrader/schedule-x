@@ -1,9 +1,9 @@
 /// <reference types="@cloudflare/workers-types" />
 import { WorkerEntrypoint } from 'cloudflare:workers'
 import { addChatRequest, type ChatRequest } from './dispatch/chat-intake'
-import { scheduleForDays, bookFromEmail, cancelFromEmail, type EmailBooking } from './dispatch/email-booking'
+import { scheduleForDays, bookFromEmail, cancelFromEmail, jobDays, takeOff, type EmailBooking } from './dispatch/email-booking'
 import { crmDelete, crmPut, type CrmResult } from './dispatch/crm-guard'
-import { applyApprovedChange, clearPending, type ApprovedChange } from './dispatch/approved'
+import { applyApprovedChange, clearPending, reconcilePending, type ApprovedChange } from './dispatch/approved'
 import { retryUnloggedCancels } from './dispatch/approval'
 import { adminPasswordLogin, adminPasswordLogout, adminPasswordSession } from './admin-password'
 import { bearerToken, principalFromHub, resolvePrincipal, type Principal } from './auth'
@@ -14,7 +14,7 @@ import { isMessageKey, t, type Locale } from './i18n'
 import { brandName, crmHost, employeeMode, employeeWorkspace, isDefaultTenant, locale, serviceName, timezone, wcprKit, type Env } from './tenant'
 import { ClientError, encoder, equalBytes, error, hex, hmacBytes, json, requireSameOrigin, sha256 } from './util'
 
-import { ACCULYNX_SYNC_CRON, runAccuLynxSync, syncStatus } from './acculynx-sync'
+import { ACCULYNX_SYNC_CRON, catchUp, runAccuLynxSync, syncStatus } from './acculynx-sync'
 export type { Env }
 
 type EventInput = { title: string; start: string; end: string; isAllDay?: boolean; calendarId?: string; description?: string; location?: string }
@@ -120,9 +120,10 @@ export async function signedWebhookRequest(env: Env, outbox: Record<string, unkn
 }
 
 export async function drainWebhookOutbox(env: Env) {
-  const now = new Date().toISOString(); const rows = await env.CALENDAR_DB.prepare("SELECT * FROM calendar_webhook_outbox WHERE status IN ('pending','failed') AND next_attempt_at<=? ORDER BY created_at LIMIT 25").bind(now).all<Record<string, unknown>>()
+  // A Worker stopped in the middle leaves its row "delivering": taken over after 15 minutes (the CRM ignores a second copy of the same id).
+  const now = new Date().toISOString(); const stale = new Date(Date.now() - 15 * 60_000).toISOString(); const rows = await env.CALENDAR_DB.prepare("SELECT * FROM calendar_webhook_outbox WHERE (status IN ('pending','failed') AND next_attempt_at<=?) OR (status='delivering' AND updated_at<?) ORDER BY created_at LIMIT 10").bind(now, stale).all<Record<string, unknown>>()
   for (const row of rows.results) {
-    const claimed = await env.CALENDAR_DB.prepare("UPDATE calendar_webhook_outbox SET status='delivering',attempts=attempts+1,updated_at=? WHERE id=? AND status IN ('pending','failed')").bind(now, row.id).run(); if (Number(claimed.meta.changes) !== 1) continue
+    const claimed = await env.CALENDAR_DB.prepare("UPDATE calendar_webhook_outbox SET status='delivering',attempts=attempts+1,updated_at=? WHERE id=? AND (status IN ('pending','failed') OR (status='delivering' AND updated_at<?))").bind(now, row.id, stale).run(); if (Number(claimed.meta.changes) !== 1) continue
     try { const response = await signedWebhookRequest(env, row); if (!response.ok) { const detail = (await response.text()).slice(0, 240); throw new Error(`crm_webhook_http_${response.status}:${detail}`) } await env.CALENDAR_DB.prepare("UPDATE calendar_webhook_outbox SET status='delivered',last_error=NULL,updated_at=? WHERE id=?").bind(new Date().toISOString(), row.id).run() }
     catch (caught) { const attempts = Number(row.attempts ?? 0) + 1; const next = new Date(Date.now() + Math.min(3600, 2 ** Math.min(attempts, 10) * 5) * 1000).toISOString(); await env.CALENDAR_DB.prepare("UPDATE calendar_webhook_outbox SET status='failed',last_error=?,next_attempt_at=?,updated_at=? WHERE id=?").bind(String(caught).slice(0, 500), next, new Date().toISOString(), row.id).run() }
   }
@@ -256,9 +257,12 @@ export class DispatchRpc extends WorkerEntrypoint<Env> {
   // Read-only: every dated job in a range, for the approval summary of a calendar request (Work Orders Worker).
   scheduleForDays(from: string, to: string) { return scheduleForDays(this.env, from, to) }
   async cancelFromEmail(ref: string, by: string) { const result = await cancelFromEmail(this.env, ref, by); this.ctx.waitUntil(drainWebhookOutbox(this.env)); return result }
+  // One job's live entries, and the days the crew app took off (Work Orders, src/settle.ts).
+  jobDays(acculynxId: string, from: string, to: string) { return jobDays(this.env, acculynxId, from, to) }
+  async takeOff(input: { ids: string[]; from: string; to: string; by: string }) { const result = await takeOff(this.env, input); this.ctx.waitUntil(drainWebhookOutbox(this.env)); return result }
   // Schedule approval (Work Orders only): an accepted calendar request is written once; a rejected one stops showing as pending.
   async applyApprovedChange(input: ApprovedChange) { const result = await applyApprovedChange(this.env, input); if (result.ok) this.ctx.waitUntil(drainWebhookOutbox(this.env)); return result }
-  clearPending(input: { requestId: string; boardEventId?: string | null }) { return clearPending(this.env, input) }
+  clearPending(input: { requestId: string; boardEventId?: string | null; status?: string }) { return clearPending(this.env, input) }
 }
 
 /** The WCPR Chat assistant's own entrypoint: it can only file requests. A Worker bound to DispatchRpc can also call
@@ -277,5 +281,5 @@ export default {
     const headers = new Headers(response.headers); headers.set('strict-transport-security', HSTS)
     return new Response(response.body, { status: response.status, statusText: response.statusText, headers })
   },
-  async scheduled(event: ScheduledController, env: Env, ctx: ExecutionContext) { ctx.waitUntil(event.cron === ACCULYNX_SYNC_CRON ? runAccuLynxSync(env, outboxStatement) : Promise.all([drainWebhookOutbox(env), retryUnloggedCancels(env).catch((caught) => console.error('unlogged_cancel_retry_failed', String(caught).slice(0, 200)))])) },
+  async scheduled(event: ScheduledController, env: Env, ctx: ExecutionContext) { const minute = new Date(event.scheduledTime).getUTCMinutes(); ctx.waitUntil(event.cron === ACCULYNX_SYNC_CRON ? runAccuLynxSync(env, outboxStatement) : minute % 5 === 3 ? catchUp(env, outboxStatement) : Promise.all([drainWebhookOutbox(env), retryUnloggedCancels(env).catch((caught) => console.error('unlogged_cancel_retry_failed', String(caught).slice(0, 200))), ...(minute % 10 === 0 ? [reconcilePending(env).catch((caught) => console.error('pending_reconcile_failed', String(caught).slice(0, 200)))] : [])])) },
 } satisfies ExportedHandler<Env>

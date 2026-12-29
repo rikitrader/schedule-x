@@ -62,10 +62,10 @@ describe('booking', () => {
 })
 
 describe('AccuLynx appointments on the board', () => {
-  it('shows whose calendar it is, guesses the service, and reserves that person', async () => {
+  it('shows whose calendar it is, reads a visit as an inspection whatever its notes say, and reserves that person', async () => {
     synced('a1')
     const { jobs, crews } = (await api('office', 'GET', '/board?from=2027-03-02&to=2027-03-02')).body
-    expect(jobs).toHaveLength(1); expect(jobs[0]).toMatchObject({ id: 'a1', assignee: 'Pat', service: 'Repair', serviceGuessed: true, fromAccuLynx: true, date: '2027-03-02', time: 540, minutes: 120, notes: '' })
+    expect(jobs).toHaveLength(1); expect(jobs[0]).toMatchObject({ id: 'a1', assignee: 'Pat', service: 'Inspection', serviceGuessed: true, fromAccuLynx: true, date: '2027-03-02', time: 540, minutes: 120, notes: '' })
     expect(crews).toContain('Pat')
     expect((await api('office', 'POST', '/jobs', job('Clash', at(660), 'Pat'))).status).toBe(409)
   })

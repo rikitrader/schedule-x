@@ -77,6 +77,12 @@ export async function crmPut(env: Env, workspaceId: string, id: string, input: I
     await auditRow(env, conflictId(id, revision, current.revision), 'event.sync_conflict', current, id, { title: current.title, changes: ['The CRM sent an older copy of this job; the board copy was kept.'], crmRevision: revision, boardRevision: current.revision, before, after }, now).run()
     return { status: 200, body: { conflict: true } }
   }
+  // The CRM's reconcile sends every event again, three times a day. The same copy is not an edit: writing it would stamp
+  // updated_at, and the AccuLynx sync would take the entry for hand-edited and ignore AccuLynx from then on.
+  if (input.title === current.title && input.start === current.start_at && input.end === current.end_at && (input.isAllDay ? 1 : 0) === current.is_all_day && (input.location ?? '') === current.location && (input.description ?? '') === current.description) {
+    if (revision > current.revision) await env.CALENDAR_DB.prepare('UPDATE calendar_events SET revision=? WHERE workspace_id=? AND id=? AND revision=?').bind(revision, workspaceId, id, current.revision).run()
+    return { status: 200, body: null }
+  }
   const scheduled = await store.findScheduled(env, id); const tz = timezone(env)
   const moved = input.start !== current.start_at || input.end !== current.end_at || (input.isAllDay ? 1 : 0) !== current.is_all_day
   if (scheduled && approvalOn(env)) {

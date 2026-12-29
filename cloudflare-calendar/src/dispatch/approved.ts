@@ -12,7 +12,7 @@ import * as store from './store'
 
 export type ApprovedChange = { requestId: string; boardEventId: string | null; date: string; days: number; time: number | null; minutes: number; assignee: string; service: string }
 type PendingRow = { request_id: string; event_id: string | null; planned_id: string; source: string; kind: string; proposed_json: string; status: 'waiting' | 'applied' | 'cleared'; cleared_reason?: string | null }
-type BoardProposal = Proposal & { baseVersion?: string | null; job?: store.Saved; changed?: string[]; sync?: { appointmentId: string; fingerprint: string; sourceRef: string; event: SyncedEvent } }
+type BoardProposal = Proposal & { baseVersion?: string | null; job?: store.Saved; changed?: string[]; sync?: { appointmentId: string; fingerprint: string; sourceRef: string; event: SyncedEvent; jobId?: string | null } }
 
 const REQUEST_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/u
 const EVENT_ID = /^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,191}$/u
@@ -71,11 +71,13 @@ export async function applyApprovedChange(env: Env, c: ApprovedChange): Promise<
   if (current && proposal.job) for (const key of proposal.changed ?? []) (job as Record<string, unknown>)[key] = (proposal.job as Record<string, unknown>)[key]
   if (current && !current.fromAccuLynx) job.description = job.notes
   const sync = proposal.sync
-  if (sync) Object.assign(job, { title: sync.event.title, location: sync.event.location, description: sync.event.description, departmentKey: sync.event.departmentKey, notes: current?.notes ?? '' })
+  if (sync) Object.assign(job, { title: sync.event.title, location: sync.event.location, description: sync.event.description, departmentKey: sync.event.departmentKey, notes: current?.notes ?? '', acculynxJobId: job.acculynxJobId ?? sync.jobId ?? null })
   job.service = SERVICES.find((name) => name === c.service) ?? job.service ?? guessService(`${job.title}\n${job.description}`)
   const assignee = cleanAssignee(c.assignee); const derived = row && row.own_assignee === null ? row.assignee : null
   job.assignee = derived !== null && assignee === derived ? null : assignee
   if (job.status === 'Canceled') job.status = 'Scheduled' // an approved booking or move puts the job back on
+  // "Confirmed" was the customer's yes to the old day.
+  if (current && job.status === 'Confirmed' && (current.date !== c.date || (current.allDay ? null : current.time) !== c.time)) job.status = 'Scheduled'
   let slot: store.Slot
   try { slot = c.time === null ? store.allDaySlot(env, c.date, c.days) : store.slotFor(env, c.date, c.time, c.minutes) }
   catch (caught) { if (caught instanceof ClientError) return fail(caught.message); throw caught }
@@ -111,13 +113,24 @@ export async function applyApprovedChange(env: Env, c: ApprovedChange): Promise<
   return fail(clash ?? 'The board changed at the same moment; nothing was applied. Try again.')
 }
 
-/** Rejected, expired or withdrawn: the proposal stops showing. Idempotent; an unknown id is fine. */
-export async function clearPending(env: Env, input: { requestId: string; boardEventId?: string | null }): Promise<{ ok: boolean }> {
+/** Every 10 minutes: a proposal Work Orders already closed, but could not tell the board about, stops showing (50 of them, any 50, so none is never looked at). */
+export async function reconcilePending(env: Env) {
+  if (!env.WORKORDERS?.requestStatus) return { cleared: 0 }
+  const ids = (await env.CALENDAR_DB.prepare("SELECT request_id FROM pending_changes WHERE status='waiting' ORDER BY random() LIMIT 50").all<{ request_id: string }>()).results.map((row) => row.request_id)
+  if (!ids.length) return { cleared: 0 }
+  const answers = await env.WORKORDERS.requestStatus(ids); let cleared = 0
+  for (const answer of Array.isArray(answers) ? answers : []) if (ids.includes(answer?.id) && ['rejected', 'expired', 'withdrawn', 'replaced'].includes(answer.status)) { await clearPending(env, { requestId: answer.id, status: answer.status }); cleared += 1 }
+  return { cleared }
+}
+
+const CLEARED = ['rejected', 'expired', 'withdrawn', 'replaced', 'superseded']
+/** Rejected, expired, withdrawn or replaced: the proposal stops showing and remembers why. Idempotent; an unknown id is fine. */
+export async function clearPending(env: Env, input: { requestId: string; boardEventId?: string | null; status?: string }): Promise<{ ok: boolean }> {
   if (!wcprKit(env) || !employeeMode(env)) return { ok: false }
   if (!input || typeof input.requestId !== 'string' || !REQUEST_ID.test(input.requestId)) return { ok: false }
   const now = new Date().toISOString()
   const results = await env.CALENDAR_DB.batch([
-    env.CALENDAR_DB.prepare("UPDATE pending_changes SET status='cleared',cleared_at=? WHERE request_id=? AND status='waiting'").bind(now, input.requestId),
+    env.CALENDAR_DB.prepare("UPDATE pending_changes SET status='cleared',cleared_reason=?,cleared_at=? WHERE request_id=? AND status='waiting'").bind(CLEARED.includes(input.status ?? '') ? input.status! : null, now, input.requestId),
     env.CALENDAR_DB.prepare("UPDATE acculynx_requests SET status='cleared',updated_at=? WHERE request_id=? AND status='waiting'").bind(now, input.requestId),
   ])
   if (Number(results[0].meta.changes) === 1) await logStatement(env, { source: 'external', eventId: typeof input.boardEventId === 'string' ? input.boardEventId.slice(0, 192) : null, requester: 'Work Orders', result: 'cleared', requestId: input.requestId }, now).run()
