@@ -51,12 +51,16 @@ function render() {
 function notice(message: string, signIn = false) { const node = $('notice'); node.hidden = !message; node.textContent = message; if (signIn) { const link = document.createElement('a'); link.href = '/'; link.textContent = ' Sign in again'; node.insertAdjacentElement('beforeend', link) } }
 
 /** Jobs the last AccuLynx sync could not put here: said out loud, because an empty day looks the same as a free one. */
-const missingText = (list: Array<{ date: string; title: string; message: string }>) => (list.length ? `AccuLynx changes not on this calendar yet: ${list.map((m) => `${m.title}, ${shortDate(m.date)} (${m.message})`).join('; ')}` : '')
+type Missing = { date: string; title: string; message: string; status?: boolean }
+export function missingText(list: Missing[]) {
+  const jobs = list.filter((m) => !m.status)
+  return [...list.filter((m) => m.status).map((m) => m.message), ...(jobs.length ? [`AccuLynx changes not on this calendar yet: ${jobs.map((m) => `${m.title}, ${shortDate(m.date)} (${m.message})`).join('; ')}`] : [])].join(' ')
+}
 
 async function load() {
   const turn = ++loading; const view = period(mode, day)
   try {
-    const data = await api<{ jobs: Job[]; requests: Job[]; crews: string[]; pending?: PendingView[]; missing?: Array<{ date: string; title: string; message: string }> }>(`/api/dispatch/board?from=${view.from}&to=${view.to}`)
+    const data = await api<{ jobs: Job[]; requests: Job[]; crews: string[]; pending?: PendingView[]; missing?: Missing[] }>(`/api/dispatch/board?from=${view.from}&to=${view.to}`)
     if (turn !== loading) return // a newer view was asked for while this one was on its way
     if (![data.jobs, data.requests, data.crews, data.pending ?? [], data.missing ?? []].every(Array.isArray)) throw new Error('Incomplete schedule. Please retry.')
     loadedView = `${view.from}:${view.to}`; failed = ''

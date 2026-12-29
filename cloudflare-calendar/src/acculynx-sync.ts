@@ -9,7 +9,7 @@ import { sha256 } from './util'
 import { jobDays } from './dispatch/email-booking'
 import { firstRevision } from './dispatch/store'
 import { approvalOn, clearWaiting, gate, isProduction, lastDateOf, logStatement, productionCrews, crewRoster, spanSchedule, type Outcome, type Schedule } from './dispatch/approval'
-import { guessService, isVisit, shortDate, type Service } from './dispatch/rules'
+import { clock, guessService, isVisit, shortDate, type Service } from './dispatch/rules'
 
 const ALX = 'https://api.acculynx.com/api/v2'
 /** 06:00, 12:00 and 17:00 Pacific in winter (UTC-8); an hour later in summer. */
@@ -39,6 +39,9 @@ export const editedSinceSync = (row: MappingRow) => row.revision !== null && Boo
 const boardCopy = (row: MappingRow) => ({ title: row.title ?? '', start: row.start_at ?? '', end: row.end_at ?? '', location: row.location ?? '' })
 
 export const syncEnabled = (env: Env) => Boolean(env.ACCULYNX_API_KEY) && env.ACCULYNX_SYNC === 'true' && Object.keys(departmentMap(env)).length > 0
+
+/** The sync is meant to run here but its key or its calendar list is missing: said out loud, or it would just never run. */
+const notConnected = (env: Env) => env.ACCULYNX_SYNC === 'true' && !syncEnabled(env)
 
 /** AccuLynx sends allDay as the string "False"/"True". */
 const isTrue = (value: unknown) => value === true || String(value).toLowerCase() === 'true'
@@ -225,28 +228,44 @@ async function syncOnce(env: Env, outbox: OutboxFn, nowDate: Date) {
     // About 60 a batch, never splitting one entry: half an entry written would look edited by hand at the next run.
     cuts.push(statements.length)
     for (let from = 0, i = 1; i < cuts.length; i += 1) if (i === cuts.length - 1 || cuts[i + 1] - from > 60) { if (cuts[i] > from) await env.CALENDAR_DB.batch(statements.slice(from, cuts[i])); from = cuts[i] }
-    const result = { ok: true, ranAt: now, windows: windows.length, fetched: appointments.size, created: plan.creates.length, updated: plan.updates.length, deleted: deletesBlocked ? 0 : plan.deletes.length, conflicts: plan.conflicts.length, deletesBlocked, backfillCursor: nextCursor.toString(), ...(approval ?? {}) }
+    const result = { ok: true, ranAt: now, unmapped: unmappedCalendars(appointments, departmentMap(env), today.toString(), tz), windows: windows.length, fetched: appointments.size, created: plan.creates.length, updated: plan.updates.length, deleted: deletesBlocked ? 0 : plan.deletes.length, conflicts: plan.conflicts.length, deletesBlocked, backfillCursor: nextCursor.toString(), ...(approval ?? {}) }
     await env.CALENDAR_DB.batch([writeState(env, 'backfill_cursor', nextCursor.toString(), now), writeState(env, 'last_result', JSON.stringify(result), now)])
     console.log(JSON.stringify({ msg: 'acculynx_sync', ...result }))
     return result
   } catch (caught) {
-    // Who still waits their turn is kept, or catchUp would stop until the next daily sync.
-    const { waitingTurn = 0, requestFailures = 0 } = JSON.parse((await readState(env, 'last_result').catch(() => null)) ?? '{}') as { waitingTurn?: number; requestFailures?: number }
-    const result = { ok: false, ranAt: now, error: String(caught).slice(0, 300), waitingTurn, requestFailures }
+    // Who still waits their turn is kept, or catchUp would stop until the next daily sync; so are the last good run and what it listed.
+    const { waitingTurn = 0, requestFailures = 0, deferred, unmapped, ...before } = JSON.parse((await readState(env, 'last_result').catch(() => null)) ?? '{}') as LastResult
+    const result = { ok: false, ranAt: now, okAt: lastGood(before), error: String(caught).slice(0, 300), waitingTurn, requestFailures, deferred, unmapped }
     await writeState(env, 'last_result', JSON.stringify(result), now).run()
     console.error(JSON.stringify({ msg: 'acculynx_sync_failed', ...result }))
     return result
   }
 }
 
-/** Every few minutes: entries the last sync did not get to ask about are asked now, not at the next of the three daily syncs. */
+type LastResult = { ok?: boolean; ranAt?: string; okAt?: string | null; waitingTurn?: number; requestFailures?: number; deferred?: number; unmapped?: Array<{ name: string; entries: number }> }
+const lastGood = (last: LastResult) => (last.ok === false ? last.okAt : last.ranAt) ?? null
+/** The longest gap between two daily syncs is 13 hours. A run that was stopped halfway writes no result, so the clock has to tell. */
+const LATE_MS = 15 * 3_600_000
+const behind = (last: LastResult) => last.ok === false || Date.now() - Date.parse(lastGood(last) ?? '') > LATE_MS
+
+/** AccuLynx calendars with entries from today on that nobody gave a department (new, or renamed): their entries went to General. */
+function unmappedCalendars(appointments: Map<string, Appointment>, departments: Record<string, string>, today: string, tz: string) {
+  const found = new Map<string, number>()
+  for (const a of appointments.values()) {
+    if (a.calendar === COMPANY_CALENDAR || Object.hasOwn(departments, a.calendar)) continue
+    try { const e = toEvent(a, tz, departments); if (lastDateOf(spanSchedule(e.start, e.end, tz)) >= today) found.set(a.calendar, (found.get(a.calendar) ?? 0) + 1) } catch { /* listed as unreadable */ }
+  }
+  return [...found].map(([name, entries]) => ({ name, entries }))
+}
+
+/** Every few minutes: a sync that failed is tried again, and entries the last sync did not get to ask about are asked now, not at the next of the three daily syncs. */
 export async function catchUp(env: Env, outbox: OutboxFn, now = new Date()) {
   if (!syncEnabled(env)) return { skipped: true }
-  const last = JSON.parse((await readState(env, 'last_result')) ?? '{}') as { ranAt?: string; waitingTurn?: number; requestFailures?: number }
+  const last = JSON.parse((await readState(env, 'last_result')) ?? '{}') as LastResult
   if (last.waitingTurn) return runAccuLynxSync(env, outbox, now)
-  // Only entries that failed are left: ask again after 5, 10, 20 ... minutes, at most 4 hours, so one that always fails does not run all day.
+  // The whole run failed, or only entries that failed are left: ask again after 5, 10, 20 ... minutes, at most 4 hours, so one that always fails does not run all day.
   const tries = Number(await readState(env, 'catch_up_tries')) || 0
-  if (!last.requestFailures) { if (tries) await writeState(env, 'catch_up_tries', '0', now.toISOString()).run(); return { skipped: true } }
+  if (!last.requestFailures && last.ok !== false) { if (tries) await writeState(env, 'catch_up_tries', '0', now.toISOString()).run(); return { skipped: true } }
   if (now.getTime() < Date.parse(last.ranAt ?? '') + Math.min(5 * 2 ** tries, 240) * 60_000 - 60_000) return { skipped: true }
   await writeState(env, 'catch_up_tries', String(Math.min(tries + 1, 10)), now.toISOString()).run()
   return runAccuLynxSync(env, outbox, now)
@@ -325,9 +344,11 @@ export async function holdProduction(env: Env, plan: Plan, deletesBlocked: boole
     return false
   }
   // AccuLynx moved on (a newer version) or back (it matches the board again): an older request still waiting for that
-  // appointment is stale and must never be applied.
+  // appointment is stale and must never be applied. So is one for an entry AccuLynx dropped (even while its removal is refused
+  // or waits) or whose times it can no longer tell.
+  const left = new Set([...plan.unreadable.map((a) => a.id), ...(deletesBlocked ? [] : plan.deletes.map((d) => d.appointment_id))])
   const open = await env.CALENDAR_DB.prepare("SELECT source_ref, appointment_id, fingerprint, event_id, request_id FROM acculynx_requests WHERE status='waiting' AND fingerprint NOT LIKE 'delete:%' LIMIT 500").all<{ source_ref: string; appointment_id: string; fingerprint: string; event_id: string; request_id: string | null }>()
-  const stale = open.results.filter((row) => plan.fingerprints.has(row.appointment_id) && plan.fingerprints.get(row.appointment_id) !== row.fingerprint)
+  const stale = open.results.filter((row) => left.has(row.appointment_id) || (plan.fingerprints.has(row.appointment_id) && plan.fingerprints.get(row.appointment_id) !== row.fingerprint))
   if (stale.length) await env.CALENDAR_DB.batch(stale.flatMap((row) => [
     env.CALENDAR_DB.prepare("UPDATE acculynx_requests SET status='cleared',updated_at=? WHERE source_ref=? AND status='waiting'").bind(now, row.source_ref),
     env.CALENDAR_DB.prepare("UPDATE pending_changes SET status='cleared',cleared_reason='superseded',cleared_at=? WHERE request_id=? AND status='waiting'").bind(now, row.request_id ?? ''),
@@ -440,21 +461,33 @@ async function listDifferences(env: Env, appointments: Map<string, Appointment>,
   if (lines.length) await env.CALENDAR_DB.batch(lines.map((l) => logStatement(env, { source: 'acculynx', kind: 'differs', requester: 'AccuLynx sync', proposed: { date: l.date, title: l.title, departmentKey: l.departmentKey }, result: 'differs', message: l.message }, now)))
 }
 
-/** Production entries the last run could not put on the board or send for approval, so nobody has to notice they are missing. */
-export async function missedByLastSync(env: Env) {
+export type SyncNote = { date: string; title: string; departmentKey: string; message: string; /** A sentence about the sync itself, not about one job. An empty department is for everybody. */ status?: true }
+const syncNote = (message: string, departmentKey = ''): SyncNote => ({ date: '', title: '', departmentKey, message, status: true })
+/** What the board says about the sync: it stopped, a calendar nobody placed, and the production entries the last good run could not
+ *  put on the board or send for approval, so nobody has to notice they are missing. */
+export async function missedByLastSync(env: Env): Promise<SyncNote[]> {
+  if (notConnected(env)) return [syncNote('AccuLynx is not connected, so nothing new comes in from it. Tell an administrator.')]
   const value = syncEnabled(env) ? await readState(env, 'last_result') : null
-  const last = value ? JSON.parse(value) as { ranAt?: string; deferred?: number } : null; const ranAt = last?.ranAt; if (!ranAt) return []
-  const rows = await env.CALENDAR_DB.prepare("SELECT proposed_json, message FROM schedule_write_log WHERE created_at=? AND source='acculynx' AND result IN ('refused','unreachable','deferred','differs') ORDER BY json_extract(proposed_json,'$.date') LIMIT 120").bind(ranAt).all<{ proposed_json: string; message: string | null }>()
-  const over = (last?.deferred ?? 0) - 50 // only the first 50 are logged one by one
-  const list = rows.results.map((row) => { const p = JSON.parse(row.proposed_json) as { date: string; title?: string; departmentKey?: string }; return { date: p.date, title: p.title ?? 'AccuLynx entry', departmentKey: p.departmentKey ?? 'operations', message: row.message ?? '' } }).sort((a, b) => a.date.localeCompare(b.date))
-  if (over > 0) list.push({ date: ranAt.slice(0, 10), title: `${over} more`, departmentKey: 'operations', message: 'are waiting their turn, a few minutes.' })
-  return list
+  const last = value ? JSON.parse(value) as LastResult : null; if (!last?.ranAt) return []
+  const good = lastGood(last); const list: SyncNote[] = []
+  if (behind(last)) {
+    const at = good ? Temporal.Instant.from(good).toZonedDateTimeISO(timezone(env)) : null
+    list.push(syncNote(`AccuLynx has not come in ${at ? `since ${shortDate(at.toPlainDate().toString())}, ${clock(at.hour * 60 + at.minute)}` : 'yet'}. The calendar keeps trying by itself. Until then, look in AccuLynx for new dates.`))
+  }
+  if (last.unmapped?.length) list.push(syncNote(`These AccuLynx calendars are new or were renamed, so their entries went to General: ${last.unmapped.map((c) => `${c.name} (${c.entries})`).join(', ')}. Tell an administrator which department they belong to.`, 'operations'))
+  if (!good) return list
+  const rows = await env.CALENDAR_DB.prepare("SELECT proposed_json, message FROM schedule_write_log WHERE created_at=? AND source='acculynx' AND result IN ('refused','unreachable','deferred','differs') ORDER BY json_extract(proposed_json,'$.date') LIMIT 120").bind(good).all<{ proposed_json: string; message: string | null }>()
+  const over = (last.deferred ?? 0) - 50 // only the first 50 are logged one by one
+  const entries = rows.results.map((row): SyncNote => { const p = JSON.parse(row.proposed_json) as { date: string; title?: string; departmentKey?: string }; return { date: p.date, title: p.title ?? 'AccuLynx entry', departmentKey: p.departmentKey ?? 'operations', message: row.message ?? '' } }).sort((a, b) => a.date.localeCompare(b.date))
+  if (over > 0) entries.push({ date: good.slice(0, 10), title: `${over} more`, departmentKey: 'operations', message: 'are waiting their turn, a few minutes.' })
+  return [...list, ...entries]
 }
 
 export async function syncStatus(env: Env) {
+  if (notConnected(env)) return { ok: false, ranAt: null, connected: false }
   if (!syncEnabled(env)) return null
   const value = await readState(env, 'last_result').catch(() => null)
   // /api/health is public: expose only whether the last run worked and when. Counts and errors stay in D1 and the logs.
-  const last = value ? JSON.parse(value) as { ok?: boolean; ranAt?: string } : {}
-  return { ok: last.ok ?? null, ranAt: last.ranAt ?? null }
+  const last = value ? JSON.parse(value) as LastResult : {}
+  return { ok: last.ranAt ? !behind(last) && (last.ok ?? null) : null, ranAt: last.ranAt ?? null }
 }

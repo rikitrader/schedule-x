@@ -267,7 +267,9 @@ describe('AccuLynx sync with the gate on', () => {
     }))
   }
   const synced = (extra = {}) => { const on = makeEnv({ ACCULYNX_SYNC: 'true', ACCULYNX_API_KEY: 'k', ACCULYNX_CALENDAR_DEPARTMENTS: JSON.stringify({ 'Field Calendar': 'operations' }), ...extra }); on.CALENDAR_DB.raw.prepare("INSERT INTO acculynx_sync_state (key,value,updated_at) VALUES ('backfill_cursor','2099-01-01','x')").run(); return on }
-  const run = (on: TestEnv, at: string) => runAccuLynxSync(on, outbox, new Date(at))
+  // The board is read right after the run, so it lives at the same moment.
+  const run = (on: TestEnv, at: string) => { vi.useFakeTimers({ toFake: ['Date'], now: new Date(at) }); return runAccuLynxSync(on, outbox, new Date(at)) }
+  afterEach(() => { vi.useRealTimers() })
 
   it('turns a production appointment into one request, however often it is seen; other appointments sync as before', async () => {
     const on = synced()

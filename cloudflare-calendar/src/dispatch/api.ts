@@ -292,7 +292,7 @@ async function board(url: URL, env: Env, principal: Principal) {
   // Proposals waiting in Work Orders: a badge on the live job, and a dashed "proposed" card where it would go.
   const pending = approvalOn(env) ? (await openProposals(env, (key) => principal.roles.has(key))).map((view) => (principal.roles.get(view.departmentKey) === 'viewer' ? { ...view, title: redactMoney(view.title), reason: redactMoney(view.reason) } : view)) : []
   const withPending = (job: Job): Job => { const mine = pending.filter((view) => view.eventId === job.id); return mine.length ? { ...job, pending: mine } : job }
-  const missing = approvalOn(env) ? (await missedByLastSync(env)).filter((entry) => principal.roles.has(entry.departmentKey)).map((entry) => (principal.roles.get(entry.departmentKey) === 'viewer' ? { ...entry, title: redactMoney(entry.title) } : entry)) : []
+  const missing = approvalOn(env) ? (await missedByLastSync(env)).filter((entry) => !entry.departmentKey || principal.roles.has(entry.departmentKey)).map((entry) => (principal.roles.get(entry.departmentKey) === 'viewer' ? { ...entry, title: redactMoney(entry.title) } : entry)) : []
   return json({ jobs: rows.map((row) => withPending(shown(store.jobFromRow(row, tz)))), requests: requests.map((job) => withPending(shown(job))), crews, ...(approvalOn(env) ? { pending, missing } : {}) })
 }
 

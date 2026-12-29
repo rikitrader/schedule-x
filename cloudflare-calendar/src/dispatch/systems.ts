@@ -1,7 +1,7 @@
 // Workflow & setup: numbered cards that open and close, one line per connection, drawn from what /api/dispatch/systems reports.
 import { esc, icon, plural } from './view'
 
-export type Systems = { acculynx: { ok: boolean | null; ranAt: string | null } | null; crm: { configured: boolean; delivered: number; pending: number; failed: number }; crewApp: number | null; assistant: boolean }
+export type Systems = { acculynx: { ok: boolean | null; ranAt: string | null; connected?: boolean } | null; crm: { configured: boolean; delivered: number; pending: number; failed: number }; crewApp: number | null; assistant: boolean }
 type State = 'on' | 'warn' | 'bad' | 'off' // warn = by design, bad = needs a look
 type Line = { icon: string; name: string; detail?: string; state: State; label?: string }
 const LABEL: Record<State, string> = { on: 'Working', warn: 'Partly working', bad: 'Partly working', off: 'Disconnected' }
@@ -19,7 +19,8 @@ const lineIcon = (name: string) => CHANNEL[name]
   ? `<svg class="wcpr-icon lg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${CHANNEL[name]}</svg>`
   : icon(name).replace('sm', 'lg')
 
-export function systemsHtml(now: Systems) {
+export function systemsHtml(state: Systems) {
+  const now = state.acculynx?.connected === false ? { ...state, acculynx: null } : state
   const ran = now.acculynx?.ranAt ? new Date(now.acculynx.ranAt).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZone: 'America/Los_Angeles' }) : ''
   const sections: Array<[string, Line[]]> = [
     ['Intake and triage', [
