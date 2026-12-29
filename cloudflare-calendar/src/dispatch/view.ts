@@ -30,11 +30,13 @@ export function applyFilters(jobs: Job[], filters: Filters) {
 }
 /** Changes waiting for approval obey the same search and filters as the jobs. */
 export const applyToPending = (pending: PendingView[], filters: Filters) => pending.filter((p) => p.kind !== 'cancel' && matches({ ...p, location: '' }, filters))
+/** "pena" finds PEÑA here too, as in the server's search (store.ts). */
+const plain = (text: string) => text.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase()
 function matches(job: Pick<Job, 'title' | 'location' | 'service' | 'departmentKey' | 'assignee'>, filters: Filters) {
-  const words = filters.text.toLowerCase().split(/\s+/u).filter(Boolean)
+  const words = plain(filters.text).split(/\s+/u).filter(Boolean)
   return (!filters.service || job.service === filters.service) && (!filters.department || job.departmentKey === filters.department)
     && (!filters.crew || (filters.crew === UNASSIGNED ? !job.assignee : job.assignee === filters.crew))
-    && words.every((word) => `${job.title} ${job.location}`.toLowerCase().includes(word))
+    && words.every((word) => plain(`${job.title} ${job.location}`).includes(word))
 }
 
 const off = (job: Job) => (job.status === 'Canceled' ? ' is-canceled' : '')

@@ -14,6 +14,7 @@ const proposal = (title: string, extra: Partial<PendingView> = {}) => ({ request
 it('C3 canceled jobs show when asked for, marked, and are never counted as booked', () => {
   const jobs = [job('Lee'), job('Kim', { status: 'Canceled' })]
   expect(applyFilters(jobs, all).map((j) => j.id)).toEqual(['Lee']); expect(applyFilters(jobs, { ...all, canceled: true })).toHaveLength(2)
+  for (const text of ['pena', 'PEÑA', 'maria', 'María']) expect(applyFilters([job('PEÑA, María'), job('Lee')], { ...all, text }).map((j) => j.id), text).toEqual(['PEÑA, María'])
   for (const mode of ['Day', 'Week', 'Month'] as const) { const html = boardHtml(mode, DAY, DAY, jobs, false); expect(html).toMatch(/is-canceled" data-job="Kim"/u); expect(html).toContain('March 2, 1 job"') }
 })
 
