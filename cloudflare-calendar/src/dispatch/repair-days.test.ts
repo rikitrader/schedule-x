@@ -133,6 +133,7 @@ describe('who the crew is', () => {
   it('a company name with a comma is one crew, and part of a name is not a crew', async () => {
     const w = world(two); await w.mail('1', WED, { service: 'Installation', assignee: 'Oak Roofing, Inc.' }); expect(await w.mail('2', WED, { assignee: 'Elm Roofing, Inc.' })).toMatchObject({ ok: true }); expect(await w.mail('3', WED, { assignee: 'Oak' })).toMatchObject({ ok: true })
     expect(await w.mail('4', WED, { assignee: 'Oak Roofing, Inc.' })).toMatchObject({ ok: false })
+    for (const end of ['L.L.C.', 'LLC', 'Inc.', 'Corp.', 'Co.', 'S.A.']) { const x = world(two); await x.mail('1', WED, { service: 'Installation', assignee: `Oak Roofing, ${end}` }); expect([end, await x.mail('2', WED, { assignee: `Elm Roofing, ${end}` })]).toMatchObject([end, { ok: true }]); expect(await x.mail('3', WED, { assignee: `Oak Roofing, ${end}` })).toMatchObject({ ok: false }) }
   })
 })
 

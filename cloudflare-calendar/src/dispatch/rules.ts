@@ -95,9 +95,11 @@ export const NAME_LETTERS: Array<[string, string]> = [...[...'áÁéÉíÍóÓú
 /** One crew or person, however it was typed: "crew a", " Crew  A " and "Crew A" are the same assignee. ASCII-only
  *  lowercasing so it matches SQLite's lower() in the clash check (see store.SCHEDULE). */
 export const assigneeKey = (name: string) => NAME_LETTERS.reduce((out, [from, to]) => out.replaceAll(from, to), name).trim().replace(/\s+/gu, ' ').replace(/[A-Z]/gu, (c) => c.toLowerCase())
+/** The end of a company's name ("Inc.", "L.L.C.", "S.A."), never a crew. Work Orders has the same list (src/crewrules.ts). */
+const ENDING = /^(?:inc|incorporated|corp|corporation|co|company|ltd|l\.? ?l\.? ?[cp]|s\.? ?a|s\.? ?r\.? ?l|c\.? ?a)\.?$/iu
 /** "Crew A, Crew B" is two crews. "Smith Roofing, Inc." is one. */
 export function crewsIn(assignee: string) {
-  const names = assignee.split(/[,;+]/u).map(cleanAssignee).filter((name) => name && !/^(?:inc|llc|corp|co|ltd)\.?$/iu.test(name)); const seen = new Set<string>()
+  const names = assignee.split(/[,;+]/u).map(cleanAssignee).filter((name) => name && !ENDING.test(name)); const seen = new Set<string>()
   return (names.length ? names : [cleanAssignee(assignee)]).filter((name) => { const key = assigneeKey(name); return !seen.has(key) && seen.add(key) })
 }
 /** How an assignee is stored: trimmed, single spaces, case kept. */
