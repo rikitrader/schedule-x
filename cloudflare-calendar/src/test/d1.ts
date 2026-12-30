@@ -14,6 +14,8 @@ class Statement {
 
 export function createD1(...scripts: string[]) {
   const db = new DatabaseSync(':memory:')
+  // The live database refuses deeper or longer queries than this (D1's limits); a query that only passes here is no use.
+  Object.assign((db as unknown as { limits?: Record<string, number> }).limits ?? {}, { exprDepth: 100, sqlLength: 100_000, variableNumber: 100, functionArg: 32 })
   db.exec('PRAGMA foreign_keys = ON')
   for (const script of scripts) db.exec(script)
   return {

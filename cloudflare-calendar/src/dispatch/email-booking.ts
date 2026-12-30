@@ -12,7 +12,7 @@ import { offDayReason, workingDays } from './work-calendar'
 // calls this over a service binding). One board entry per working day (Monday to Friday, no federal holidays), each
 // checked for a clash like a dispatcher's save, and all of them written in one transaction or none. The reference is
 // the booking's: the same reference again moves it, `cancel` cancels it.
-export type EmailBooking = { ref: string; title: string; location: string; service: string; date: string; time: number; minutes: number; days: number; assignee: string; notes: string; by: string; acculynxId?: string; /** Work Orders just checked the material for these days. */ materialChecked?: boolean; /** Crew-app requests: days in a row, Saturdays included, as the crew app writes them. */ consecutive?: boolean; /** Entries this booking takes the place of (a day moved in the crew app): canceled in the same transaction. */ replaces?: string[] }
+export type EmailBooking = { ref: string; title: string; location: string; service: string; date: string; time: number; minutes: number; days: number; assignee: string; notes: string; by: string; acculynxId?: string; /** Work Orders just checked the material for these days. */ materialChecked?: boolean; /** Crew-app requests: days in a row, Saturdays included, as the crew app writes them. */ consecutive?: boolean; /** Entries this booking takes the place of (a day moved in the crew app): canceled in the same transaction. */ replaces?: string[]; /** No start time was given: each day is an all-day entry. */ allDay?: boolean; /** See ApprovedChange. */ repairsPerDay?: number }
 export type BookingResult = { ok: true; ids: string[]; when: string; moved: boolean; material: string } | { ok: false; error: string }
 
 const DEPARTMENT = 'operations'
@@ -61,21 +61,22 @@ async function bookingRows(env: Env, ref: string) {
 /** Books (or moves) every working day of an emailed booking in one transaction: all days land, or none do. */
 export async function bookFromEmail(env: Env, b: EmailBooking): Promise<BookingResult> {
   check(env, b)
-  if (b.time + b.minutes > 1440) return { ok: false, error: 'This job runs past midnight. Start earlier or make it shorter.' }
+  if (!b.allDay && b.time + b.minutes > 1440) return { ok: false, error: 'This job runs past midnight. Start earlier or make it shorter.' }
   if (Array.isArray(b.replaces) && b.replaces.length > MAX_DAYS) throw new Error('bad_replacements')
   const reason = b.consecutive ? null : offDayReason(b.date)
   if (reason) return { ok: false, error: `${shortDate(b.date)} is ${reason === 'Saturday' || reason === 'Sunday' ? 'a ' : ''}${reason}, not a working day. Start on a weekday that is not a holiday.` }
   const assignee = cleanAssignee(clip(b.assignee, 80)); const service = SERVICES.find((name) => name === b.service) ?? ('Installation' as Service)
   const dates = b.consecutive ? Array.from({ length: b.days }, (_, i) => Temporal.PlainDate.from(b.date).add({ days: i }).toString()) : workingDays(b.date, b.days)
   let days: Array<{ id: string; date: string; slot: store.Slot }>
-  try { days = dates.map((date, i) => ({ id: dayId(b.ref, i), date, slot: store.slotFor(env, date, b.time, b.minutes) })) }
+  try { days = dates.map((date, i) => ({ id: dayId(b.ref, i), date, slot: b.allDay ? store.allDaySlot(env, date, 1) : store.slotFor(env, date, b.time, b.minutes) })) }
   catch (caught) { if (caught instanceof ClientError) return { ok: false, error: caught.message }; throw caught }
   const own = allDayIds(b.ref)
   const gone = (Array.isArray(b.replaces) ? b.replaces : []).filter((id) => typeof id === 'string' && !own.includes(id)).slice(0, 14)
   const excluded = [...own, ...gone]
+  const share = store.shareOf(env, b.repairsPerDay, service, b.acculynxId, dates)
   // Friendly answer first; the transaction below re-checks everything, so a booking that slips in between is still refused.
   for (const day of days) {
-    const clash = await store.clashMessage(env, excluded, assignee, day.slot, () => true)
+    const clash = await store.clashMessage(env, excluded, assignee, day.slot, () => true, share)
     if (clash) return { ok: false, error: clash }
   }
   const acculynxId = b.acculynxId ? String(b.acculynxId) : null
@@ -84,7 +85,7 @@ export async function bookFromEmail(env: Env, b: EmailBooking): Promise<BookingR
 
   const now = new Date().toISOString(); const existing = await bookingRows(env, b.ref)
   const moved = days.some((day) => existing.has(day.id))
-  const when = `${shortDate(dates[0])}${dates.length > 1 ? ` to ${shortDate(dates[dates.length - 1])}` : ''}, ${clock(b.time)}`
+  const when = `${shortDate(dates[0])}${dates.length > 1 ? ` to ${shortDate(dates[dates.length - 1])}` : ''}, ${b.allDay ? 'all day' : clock(b.time)}`
   // The audit row doubles as the commit marker: it is written first, any day whose slot or revision no longer holds
   // deletes it, and every write below runs only while it is still there. D1 runs a batch as one transaction.
   const marker = crypto.randomUUID(); const live = markerExists(marker)
@@ -94,7 +95,7 @@ export async function bookFromEmail(env: Env, b: EmailBooking): Promise<BookingR
     const row = existing.get(day.id)
     const job: store.Saved = { id: day.id, departmentKey: DEPARTMENT, title: clip(b.title, 200), location: clip(b.location, 300), description: '', notes: [clip(b.notes, 2500), dates.length > 1 ? `Day ${i + 1} of ${dates.length}` : ''].filter(Boolean).join('\n'), service, assignee, status: 'Scheduled', urgent: false, closeout: {}, minutes: b.minutes, acculynxJobId: acculynxId, materialCheck: material?.state ?? null }
     // Same clash rule as a dispatcher's save, except this booking's own days (a move may overlap itself).
-    const free = store.slotFree(env, excluded, assignee, day.slot)
+    const free = store.slotFree(env, excluded, assignee, day.slot, share && { ...share, days: [share.days[i]] })
     const same = row ? store.unchanged(env, row) : { sql: 'NOT EXISTS (SELECT 1 FROM calendar_events WHERE workspace_id=? AND id=?)', values: [employeeWorkspace(env), day.id] }
     checks.push(env.CALENDAR_DB.prepare(`DELETE FROM calendar_audit_log WHERE id=? AND NOT (${free.sql} AND ${same.sql})`).bind(marker, ...free.values, ...same.values))
     writes.push(...(row ? store.updateStatements(env, row, { ...job, closeout: JSON.parse(row.closeout_json) as store.Saved['closeout'] }, day.slot, live, now) : store.createStatements(env, job, day.slot, live, now)))
@@ -106,11 +107,11 @@ export async function bookFromEmail(env: Env, b: EmailBooking): Promise<BookingR
     writes.push(...cancelStatements(env, row, live, now), logStatement(env, { source: 'external', kind: 'cancel', eventId: row.id, requester: `email:${clip(b.by, 120)}`, result: 'applied_by_workorders', message: `The day was moved to ${shortDate(dates[0])}.` }, now, live))
   }
   // Work Orders calls this only for a request a decider accepted (calendar@ bookings wait there first): the append-only log records the write.
-  const logged = approvalOn(env) ? [logStatement(env, { source: 'email', sourceRef: `email:${b.ref}`, kind: moved ? 'move' : 'book', eventId: days[0].id, requester: `email:${clip(b.by, 120)}`, proposed: { date: dates[0], days: dates.length, time: b.time, minutes: b.minutes, crew: assignee, service }, result: 'applied_by_workorders' }, now, live)] : []
+  const logged = approvalOn(env) ? [logStatement(env, { source: 'email', sourceRef: `email:${b.ref}`, kind: moved ? 'move' : 'book', eventId: days[0].id, requester: `email:${clip(b.by, 120)}`, proposed: { date: dates[0], days: dates.length, time: b.allDay ? null : b.time, minutes: b.minutes, crew: assignee, service }, result: 'applied_by_workorders' }, now, live)] : []
   const results = await env.CALENDAR_DB.batch([auditStatement(env, marker, b.by, moved ? 'job.updated' : 'job.created', days[0].id, { title: clip(b.title, 200), changes }, now), ...checks, ...writes, ...logged])
   const landed = Number(results[0].meta.changes) === 1 && results.slice(1, 1 + checks.length).every((result) => Number(result.meta.changes) === 0)
   if (!landed) {
-    for (const day of days) { const clash = await store.clashMessage(env, excluded, assignee, day.slot, () => true); if (clash) return { ok: false, error: clash } }
+    for (const day of days) { const clash = await store.clashMessage(env, excluded, assignee, day.slot, () => true, share); if (clash) return { ok: false, error: clash } }
     return { ok: false, error: 'Nothing was booked: someone changed the board at the same moment. Send it again.' }
   }
   return { ok: true, ids: days.map((day) => day.id), when, moved, material: material?.state ?? 'not needed' }
