@@ -20,6 +20,7 @@ import { pruneRequestLog } from './request-log'
 import { ClientError, encoder, equalBytes, error, hex, hmacBytes, json, requireSameOrigin, sha256 } from './util'
 
 import { askFromEmail, type EmailAsk } from './dispatch/api'
+import { proposalCard } from './dispatch/repair-cards'
 import { ACCULYNX_SYNC_CRON, catchUp, runAccuLynxSync, syncStatus } from './acculynx-sync'
 export type { Env }
 
@@ -290,6 +291,8 @@ export class DispatchRpc extends WorkerEntrypoint<Env> {
   async takeOff(input: { ids: string[]; from: string; to: string; by: string }) { const result = await takeOff(this.env, input); this.ctx.waitUntil(drainWebhookOutbox(this.env)); return result }
   // Schedule approval (Work Orders only): an accepted calendar request is written once; a rejected one stops showing as pending.
   async applyApprovedChange(input: ApprovedChange) { const result = await applyApprovedChange(this.env, input); if (result.ok) this.ctx.waitUntil(drainWebhookOutbox(this.env)); return result }
+  // A repair that Work Orders is still preparing: a card ("Pending: 2 of 4"), never a booking.
+  proposalCard(input: Parameters<typeof proposalCard>[1]) { return proposalCard(this.env, input) }
   clearPending(input: { requestId: string; boardEventId?: string | null; status?: string }) { return clearPending(this.env, input) }
 }
 

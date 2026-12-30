@@ -1,5 +1,5 @@
 // Board rendering: pure functions from state to markup, so the same view draws on screen and on paper.
-import { SERVICES, addDays, cityOf, clock, formatDate, shortDate, weekday, type Job, type PendingView } from './rules'
+import { SERVICES, addDays, cityOf, clock, formatDate, shortDate, weekday, type Job, type PendingView, type RepairCard } from './rules'
 
 export type Mode = 'Day' | 'Week' | 'Month'
 export type Filters = { text: string; service: string; crew: string; department: string; canceled?: boolean }
@@ -57,15 +57,24 @@ function ghostChip(p: PendingView) {
   return p.eventId ? `<button type="button" class="chip ghost" data-job="${esc(p.eventId)}" ${title}>${text}</button>` : `<span class="chip ghost" ${title}>${text}</span>`
 }
 
-export function boardHtml(mode: Mode, day: string, today: string, jobs: Job[], canAdd: boolean, pending: PendingView[] = []) {
+/** Repairs still being prepared obey the search too; they have no crew or department to filter by. */
+export const applyToRepairs = (repairs: RepairCard[], filters: Filters) => (filters.crew || (filters.department && filters.department !== 'operations') ? [] : repairs.filter((r) => matches({ title: `Job ${r.jobNumber}`, location: '', service: 'Repair', departmentKey: '', assignee: '' }, { ...filters, department: '' })))
+const POINT = { contract: 'signed contract', labor: 'work order', material: 'material', day: 'crew and day' }
+const stillOpen = (r: RepairCard) => (r.open.length ? `Open: ${r.open.map((point) => POINT[point]).join(', ')}` : 'Nothing open')
+const repairUrl = (r: RepairCard) => `https://workorders.wcpr.pro/#/repairs/${encodeURIComponent(r.id)}`
+/** On the day looked at, dashed: nothing is booked and the crew is not held. */
+const repairCard = (r: RepairCard) => `<a class="job ghost repair" href="${repairUrl(r)}" target="_blank" rel="noopener"><span class="job-top">Repair · <span>not booked</span></span><b>Job ${esc(r.jobNumber)}</b><small><span>${esc(stillOpen(r))}</span></small><span class="pending-badge">Pending: ${r.done} of 4</span></a>`
+const repairChip = (r: RepairCard) => `<a class="chip ghost" href="${repairUrl(r)}" target="_blank" rel="noopener" title="${esc(`Repair, not booked. ${stillOpen(r)}`)}">Job ${esc(r.jobNumber)}: ${r.done} of 4</a>`
+
+export function boardHtml(mode: Mode, day: string, today: string, jobs: Job[], canAdd: boolean, pending: PendingView[] = [], repairs: RepairCard[] = []) {
   const view = period(mode, day); const month = mode === 'Month'
   return Array.from({ length: view.days }, (_, index) => {
-    const date = addDays(view.from, index); const list = jobs.filter((job) => onDay(job, date)); const live = list.filter((job) => job.status !== 'Canceled').length; const proposed = pending.filter((p) => p.kind !== 'cancel' && p.date <= date && p.lastDate >= date); const classes = ['col', date === today ? 'is-today' : '', month && date.slice(0, 7) !== day.slice(0, 7) ? 'outside' : ''].filter(Boolean).join(' ')
-    const head = `<button type="button" class="date" data-date="${date}" aria-label="${formatDate(date, { weekday: 'long', month: 'long', day: 'numeric' })}, ${plural(live, 'job')}${proposed.length ? `, ${proposed.length} proposed` : ''}"><span>${formatDate(date, { weekday: 'short' })}</span><b>${Number(date.slice(8))}</b>${month ? (live + proposed.length ? `<em>${live + proposed.length}</em>` : '') : `<i>${plural(live, 'job')}</i>`}</button>`
-    const chips = month ? [...list.map((job) => chip(job, date)), ...proposed.map(ghostChip)] : []
+    const date = addDays(view.from, index); const list = jobs.filter((job) => onDay(job, date)); const live = list.filter((job) => job.status !== 'Canceled').length; const proposed = pending.filter((p) => p.kind !== 'cancel' && p.date <= date && p.lastDate >= date); const preparing = repairs.filter((r) => r.date === date); const classes = ['col', date === today ? 'is-today' : '', month && date.slice(0, 7) !== day.slice(0, 7) ? 'outside' : ''].filter(Boolean).join(' ')
+    const head = `<button type="button" class="date" data-date="${date}" aria-label="${formatDate(date, { weekday: 'long', month: 'long', day: 'numeric' })}, ${plural(live, 'job')}${proposed.length ? `, ${proposed.length} proposed` : ''}${preparing.length ? `, ${plural(preparing.length, 'repair')} being prepared` : ''}"><span>${formatDate(date, { weekday: 'short' })}</span><b>${Number(date.slice(8))}</b>${month ? (live + proposed.length ? `<em>${live + proposed.length}</em>` : '') : `<i>${plural(live, 'job')}</i>`}</button>`
+    const chips = month ? [...list.map((job) => chip(job, date)), ...proposed.map(ghostChip), ...preparing.map(repairChip)] : []
     if (month) return `<div class="${classes}">${head}${chips.slice(0, 4).join('')}${chips.length > 4 ? `<button type="button" class="more" data-date="${date}">+${chips.length - 4} more</button>` : ''}</div>`
-    const empty = list.length || proposed.length || mode === 'Week' ? '' : '<p class="empty">No jobs this day.</p>'
-    return `<div class="${classes}">${head}<div class="jobs">${list.map((job) => card(job, date)).join('')}${proposed.map(ghost).join('')}${empty}</div>${canAdd ? `<button type="button" class="add" data-add="${date}">${icon('plus')} Add job</button>` : ''}</div>`
+    const empty = list.length || proposed.length || preparing.length || mode === 'Week' ? '' : '<p class="empty">No jobs this day.</p>'
+    return `<div class="${classes}">${head}<div class="jobs">${list.map((job) => card(job, date)).join('')}${proposed.map(ghost).join('')}${preparing.map(repairCard).join('')}${empty}</div>${canAdd ? `<button type="button" class="add" data-add="${date}">${icon('plus')} Add job</button>` : ''}</div>`
   }).join('')
 }
 
@@ -84,12 +93,13 @@ export function foundHtml(jobs: Job[], more: boolean) {
   return `<h3>On other dates</h3><ul>${jobs.map((job, index) => `<li><button type="button" class="${off(job).trim()}" data-found="${index}"><b>${esc(job.title)}</b><span>${when(job)} · ${esc(cityOf(job.location) || 'No address')} · ${esc(job.assignee || 'Unassigned')}</span><span class="state state-${job.status.replace(' ', '-').toLowerCase()}">${job.status}</span></button></li>`).join('')}</ul>${more ? '<p class="muted">There are more. Add another word to narrow it down.</p>' : ''}`
 }
 
-export function sideHtml(requests: Job[], visible: Job[], canAdd: boolean) {
+export function sideHtml(requests: Job[], visible: Job[], canAdd: boolean, repairs: RepairCard[] = []) {
   const urgent = requests.filter((job) => job.urgent).length
   const rows = (['Scheduled', 'En route', 'On site'] as const).map((status) => `<li><span class="state state-${status.replace(' ', '-').toLowerCase()}">${status}</span><b>${visible.filter((job) => job.status === status).length}</b></li>`).join('')
   return `<article class="card dark"><h2>Scheduling assistant</h2><p>${requests.length ? `${plural(requests.length, 'request')} waiting${urgent ? `, ${urgent} urgent` : ''}. Review the next open weekday slot for each assigned crew.` : 'No requests waiting for a date.'}</p>
       <button type="button" data-view="requests">Review requests (${requests.length}) ${icon('arrow-right')}</button>${canAdd ? `<button type="button" class="ghost" data-draft>Draft from a message</button>` : ''}
       <small>The slot comes from fixed rules. AI only reads a pasted message into a draft.</small></article>
+    ${repairs.length ? `<article class="card"><h2>Repairs being prepared</h2><small class="muted">Not booked yet. The crew is not held.</small><ul class="preparing">${repairs.map((r) => `<li><a href="${repairUrl(r)}" target="_blank" rel="noopener">Job ${esc(r.jobNumber)}${r.date ? ` · ${shortDate(r.date)}` : ''}</a><span class="pending-badge">Pending: ${r.done} of 4</span><small>${esc(stillOpen(r))}</small></li>`).join('')}</ul></article>` : ''}
     <article class="card"><h2>Dispatch checklist</h2><small class="muted">Current calendar view</small><ul class="checklist">${rows}</ul><button type="button" data-view="systems">Workflow &amp; setup ${icon('arrow-right')}</button></article>
     <article class="card print-card"><h2>Paper copy</h2><p class="muted">Prints the days and filters on screen.</p><button type="button" data-print>Print schedule</button></article>`
 }

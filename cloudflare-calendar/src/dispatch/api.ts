@@ -9,6 +9,7 @@ import { approvalOn, clearForCanceled, crLabel, fnv, gate, isProduction, logStat
 import { draftFromMessage } from './intake'
 import { ACCULYNX_JOB_ID, checkMaterial, needsMaterialCheck, type MaterialCheck } from './material'
 import { CLOSEOUT, SEARCH_DAYS, SERVICES, STATUSES, assigneeKey, cleanAssignee, clock, guessService, nameKey, nextOpening, redactMoney, shortDate, streetKey, type Busy, type Closeout, type Job, type Opening, type Service, type Status } from './rules'
+import { repairCards } from './repair-cards'
 import { offDayReason } from './work-calendar'
 import * as store from './store'
 
@@ -359,7 +360,7 @@ async function board(url: URL, env: Env, principal: Principal) {
   // Proposals waiting in Work Orders: a badge on the live job, and a dashed "proposed" card where it would go.
   const { pending, withPending } = await proposalsFor(env, principal)
   const missing = approvalOn(env) ? [...await missedByLastSync(env), ...await crewDifferences(env)].filter((entry) => !entry.departmentKey || principal.roles.has(entry.departmentKey)).map((entry) => (principal.roles.get(entry.departmentKey) === 'viewer' ? { ...entry, title: redactMoney(entry.title) } : entry)) : []
-  return json({ jobs: rows.map((row) => withPending(shown(store.jobFromRow(row, tz)))), requests: requests.map((job) => withPending(shown(job))), crews, ...(approvalOn(env) ? { pending, missing } : {}) })
+  return json({ jobs: rows.map((row) => withPending(shown(store.jobFromRow(row, tz)))), requests: requests.map((job) => withPending(shown(job))), crews, ...(approvalOn(env) ? { pending, missing, repairs: principal.roles.has('operations') ? await repairCards(env) : [] } : {}) })
 }
 
 /** Days where this calendar and the Crew app do not show the same jobs, as Work Orders last compared them. Nothing is moved from here. */
