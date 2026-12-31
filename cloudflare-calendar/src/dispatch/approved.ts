@@ -8,6 +8,7 @@ import { ClientError } from '../util'
 import { crLabel, scheduleOf, logStatement, type Proposal } from './approval'
 import { SERVICES, cleanAssignee, clock, guessService, shortDate, type Service } from './rules'
 import type { SyncedEvent } from '../acculynx-sync'
+import { PEOPLE_UNREAD, sharedOf } from './people'
 import * as store from './store'
 
 export type ApprovedChange = { requestId: string; boardEventId: string | null; date: string; days: number; time: number | null; minutes: number; assignee: string; service: string; /** A repair: how many a crew may have that day (Work Orders' rule). Without it any other job that day is a clash. */ repairsPerDay?: number }
@@ -91,7 +92,8 @@ export async function applyApprovedChange(env: Env, c: ApprovedChange): Promise<
   const token = crypto.randomUUID()
   const live: store.Condition = { sql: "EXISTS (SELECT 1 FROM pending_changes WHERE request_id=? AND apply_token=? AND status='waiting')", values: [c.requestId, token] }
   const share = store.shareOf(env, c.repairsPerDay, job.service, job.acculynxJobId, Array.from({ length: c.days }, (_, i) => Temporal.PlainDate.from(c.date).add({ days: i }).toString()))
-  const base = store.slotFree(env, id, assignee, slot, share)
+  const shared = await sharedOf(env, assignee, job.service, job.acculynxJobId, share?.limit); if (!shared) return fail(PEOPLE_UNREAD)
+  const base = store.slotFree(env, id, assignee, slot, share, shared)
   const snapshot = row ? store.unchanged(env, row) : waiting ? store.requestUnchanged(env, waiting) : store.ALWAYS
   const writes = row ? store.updateStatements(env, row, job, slot, live, now) : store.createStatements(env, job, slot, live, now)
   const applied: store.Condition = { sql: "EXISTS (SELECT 1 FROM pending_changes WHERE request_id=? AND apply_token=? AND status='applied')", values: [c.requestId, token] }
@@ -114,7 +116,7 @@ export async function applyApprovedChange(env: Env, c: ApprovedChange): Promise<
   await env.CALENDAR_DB.batch(statements)
   const after = await env.CALENDAR_DB.prepare('SELECT status FROM pending_changes WHERE request_id=?').bind(c.requestId).first<{ status: string }>()
   if (after?.status === 'applied') return { ok: true }
-  const clash = assignee ? await store.clashMessage(env, id, assignee, slot, () => true, share) : null
+  const clash = assignee ? await store.clashMessage(env, id, assignee, slot, () => true, share, shared) : null
   await logStatement(env, { source: pending.source, kind: pending.kind, eventId: id, requester: 'Work Orders', proposed: { date: c.date, days: c.days, time: c.time, minutes: c.minutes, crew: assignee }, result: 'apply_failed', requestId: c.requestId, message: clash ?? 'board_changed' }, now).run()
   return fail(clash ?? 'The board changed at the same moment; nothing was applied. Try again.')
 }
