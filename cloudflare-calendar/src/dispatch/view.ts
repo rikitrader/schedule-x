@@ -43,7 +43,7 @@ const off = (job: Job) => (job.status === 'Canceled' ? ' is-canceled' : '')
 const timeLabel = (job: Job, date: string) => (job.allDay ? 'All day' : job.date < date ? 'Continues' : clock(job.time))
 function card(job: Job, date: string) {
   return `<button type="button" class="job ${tone(job)}${off(job)}" data-job="${esc(job.id)}"><span class="job-top">${timeLabel(job, date)} · <span>${job.service}</span></span><b>${esc(job.title)}</b><span class="job-city">${esc(cityOf(job.location) || 'No address')}</span>
-    <small><span>${esc(job.assignee || 'Unassigned')}</span><span class="state state-${job.status.replace(' ', '-').toLowerCase()}">${job.status}</span></small>${(job.pending ?? []).map((p) => `<span class="pending-badge">${esc(p.kind === 'cancel' ? 'Pending approval' : tentative(p))} · ${esc(p.label)}</span>`).join('')}</button>`
+    <small><span>${esc(job.assignee || 'Unassigned')}</span><span class="state state-${job.status.replace(' ', '-').toLowerCase()}">${job.status}</span></small>${(job.pending ?? []).map((p) => `<span class="pending-badge">Change waiting · ${esc(p.label)}</span>`).join('')}</button>`
 }
 /** Where a change waiting in Work Orders would put the job: a dashed card, not a booking. */
 function ghost(p: PendingView) {
