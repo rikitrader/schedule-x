@@ -9,7 +9,7 @@ import { deletedHere } from '../tombstone'
 import { crmHost, timezone, type Env } from '../tenant'
 import { approvalOn, clearForCanceled, crLabel, fnv, gate, isProduction, lastDateOf, logStatement, productionCrew, scheduleOf, spanSchedule, type Schedule } from './approval'
 import { guessService, type Job } from './rules'
-import { PEOPLE_UNREAD, sharedOf } from './people'
+import { heldVisit, PEOPLE_UNREAD, sharedOf, visitDays } from './people'
 import * as store from './store'
 
 type Input = { title: string; start: string; end: string; isAllDay?: boolean; calendarId?: string; description?: string; location?: string }
@@ -114,6 +114,8 @@ export async function crmPut(env: Env, workspaceId: string, id: string, input: I
   const slot = moved && scheduled && scheduled.status !== 'Canceled' && scheduled.assignee ? span(input, tz) : null
   const shared = slot ? await sharedOf(env, scheduled!.assignee, scheduled!.service, scheduled!.acculynx_job_id) : undefined
   if (shared === null) return { status: 409, body: { error: PEOPLE_UNREAD } }
+  if (shared?.driver) return { status: 409, body: { error: shared.driver } }
+  if (slot) { const tentative = await heldVisit(env, scheduled!.assignee, scheduled!.service, scheduled!.acculynx_job_id, visitDays(spanSchedule(input.start, input.end, tz))); if (tentative) return { status: 409, body: { error: tentative } } }
   const free = store.slotFree(env, id, scheduled?.assignee ?? '', slot, undefined, shared); const quiet = unsent(workspaceId, id)
   const result = await env.CALENDAR_DB.prepare(`UPDATE calendar_events SET title=?,start_at=?,end_at=?,is_all_day=?,calendar_id=?,description=?,location=?,source='crm',revision=?,updated_at=? WHERE workspace_id=? AND id=? AND revision=? AND ${quiet.sql} AND ${free.sql}`)
     .bind(input.title, input.start, input.end, input.isAllDay ? 1 : 0, input.calendarId ?? 'public', input.description ?? '', input.location ?? '', Math.max(revision, current.revision), now, workspaceId, id, current.revision, ...quiet.values, ...free.values).run()

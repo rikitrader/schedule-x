@@ -10,7 +10,7 @@ import { draftFromMessage } from './intake'
 import { ACCULYNX_JOB_ID, checkMaterial, needsMaterialCheck, type MaterialCheck } from './material'
 import { CLOSEOUT, SEARCH_DAYS, SERVICES, STATUSES, assigneeKey, cleanAssignee, clock, guessService, nameKey, nextOpening, redactMoney, shortDate, streetKey, type Busy, type Closeout, type Job, type Opening, type Service, type Status } from './rules'
 import { offDayReason } from './work-calendar'
-import { PEOPLE_UNREAD, sharedOf } from './people'
+import { heldVisit, PEOPLE_UNREAD, sharedOf, visitDays } from './people'
 import * as store from './store'
 
 // WCPR dispatch board API (BRAND_KIT=wcpr only). Same department permissions as /api/events.
@@ -284,6 +284,8 @@ async function save(request: Request, env: Env, ctx: ExecutionContext, principal
     // Old back-to-back bookings stay editable: only a new time, a new person or a restored job has to find room.
     const needsRoom = status !== 'Canceled' && (slot !== null || assignee !== before?.assignee || before?.status === 'Canceled')
     const shared = needsRoom && held && assignee ? await sharedOf(env, assignee, service, job.acculynxJobId, share?.limit) : undefined; if (shared === null) return error(PEOPLE_UNREAD, 503)
+    if (shared?.driver) return error(shared.driver, 409)
+    if (shared) { const tentative = await heldVisit(env, assignee, service, job.acculynxJobId, visitDays(timing ?? scheduleOf(before!))); if (tentative) return error(tentative, 409) }
     const free = store.both(store.slotFree(env, jobId, assignee, needsRoom ? held : null, share, shared ?? undefined), waiting ? store.requestUnchanged(env, waiting) : store.ALWAYS)
     if (gated) {
       const kind = status === 'Canceled' ? (row && before!.status !== 'Canceled' ? 'cancel' : null) : !row || before!.status === 'Canceled' ? 'book' : 'move'

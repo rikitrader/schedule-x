@@ -76,6 +76,7 @@ export async function bookFromEmail(env: Env, b: EmailBooking): Promise<BookingR
   const excluded = [...own, ...gone]
   const share = store.shareOf(env, b.repairsPerDay, service, b.acculynxId, dates); const shared = await sharedOf(env, assignee, service, b.acculynxId, share?.limit)
   if (!shared) return { ok: false, error: PEOPLE_UNREAD }
+  if (shared.driver) return { ok: false, error: shared.driver }
   // Friendly answer first; the transaction below re-checks everything, so a booking that slips in between is still refused.
   for (const day of days) {
     const clash = await store.clashMessage(env, excluded, assignee, day.slot, () => true, share, shared)

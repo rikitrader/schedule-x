@@ -93,6 +93,7 @@ export async function applyApprovedChange(env: Env, c: ApprovedChange): Promise<
   const live: store.Condition = { sql: "EXISTS (SELECT 1 FROM pending_changes WHERE request_id=? AND apply_token=? AND status='waiting')", values: [c.requestId, token] }
   const share = store.shareOf(env, c.repairsPerDay, job.service, job.acculynxJobId, Array.from({ length: c.days }, (_, i) => Temporal.PlainDate.from(c.date).add({ days: i }).toString()))
   const shared = await sharedOf(env, assignee, job.service, job.acculynxJobId, share?.limit); if (!shared) return fail(PEOPLE_UNREAD)
+  if (shared.driver) return fail(shared.driver)
   const base = store.slotFree(env, id, assignee, slot, share, shared)
   const snapshot = row ? store.unchanged(env, row) : waiting ? store.requestUnchanged(env, waiting) : store.ALWAYS
   const writes = row ? store.updateStatements(env, row, job, slot, live, now) : store.createStatements(env, job, slot, live, now)
