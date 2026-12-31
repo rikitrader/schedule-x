@@ -11,8 +11,8 @@ const JESUS = { id: 'u1', name: 'Jesus Cazares' }; const ONE = '1579 Team'; cons
 const CREWS = [{ id: 'c1', name: ONE, members: [JESUS, { id: 'u2', name: 'Kevin Barahona' }] }, { id: 'c2', name: TWO, members: [JESUS, { id: 'u3', name: 'Román Meléndez' }] }, { id: 'c3', name: 'Crew 3', members: [{ id: 'u4', name: 'Angel Muro' }] }]
 const READY = { ok: true, needsMaterial: true, reasons: [], earliest: null, exception: null, workOrders: ['WO-1'] }
 function world(o: { crews?: any[]; limit?: number | null } = {}) {
-  const requests: any[] = []; const st = { down: false }
-  const on = makeEnv({ SCHEDULE_APPROVAL: 'on', CREW: { catalog: async () => { if (st.down) throw new Error('down'); return { crews: o.crews ?? CREWS } } }, WORKORDERS: { readiness: async () => READY, requestSchedule: async (r: any) => { requests.push(r); return { id: `CR-${100 + requests.length}`, status: 'waiting', message: '' } }, ...(o.limit === null ? {} : { repairDays: async () => ({ ok: true, repairsPerDay: o.limit ?? 2 }) }) } }) as TestEnv
+  const requests: any[] = []; const st: { down: boolean; retired?: any[] } = { down: false }
+  const on = makeEnv({ SCHEDULE_APPROVAL: 'on', CREW: { catalog: async () => { if (st.down) throw new Error('down'); return st.retired ? { crews: CREWS.filter((c) => !st.retired!.includes(c)), retired: st.retired } : { crews: o.crews ?? CREWS } } }, WORKORDERS: { readiness: async () => READY, requestSchedule: async (r: any) => { requests.push(r); return { id: `CR-${100 + requests.length}`, status: 'waiting', message: '' } }, ...(o.limit === null ? {} : { repairDays: async () => ({ ok: true, repairsPerDay: o.limit ?? 2 }) }) } }) as TestEnv
   const ask = (job: string, date: string, crew: string, more: any = {}) => as(on, 'office')('POST', '/api/dispatch/jobs', { title: `Job ${job}`, location: `${job} Oak St`, service: 'Installation', assignee: crew, departmentKey: 'operations', acculynxJobId: `acx-${job}`, reason: 'Customer called', timing: { date, lastDate: date, time: null }, allowDuplicate: true, ...more })
   const apply = (n: number) => { const r = requests[n - 1]; return applyApprovedChange(on, { requestId: `CR-${100 + n}`, boardEventId: r.boardEventId, date: r.date, days: r.days, time: r.time, minutes: r.minutes, assignee: r.crew, service: r.service, ...(o.limit === null ? {} : { repairsPerDay: o.limit ?? 2 }) }) }
   const book = async (job: string, date: string, crew: string, more: any = {}) => { const a = await ask(job, date, crew, more); if (a.status !== 202) throw new Error(JSON.stringify(a.body)); const r = await apply(requests.length); if (!r.ok) throw new Error(r.error) }
@@ -53,6 +53,16 @@ describe('one person, one day', () => {
     expect((await w.ask('1', WED, 'Jesus Cazares', { ...visit(540), acculynxJobId: null })).status).toBeLessThan(300)
     expect((await w.ask('2', WED, 'Jesus Cazares', { ...visit(660), acculynxJobId: null })).status).toBeLessThan(300)
   })
+  it('no visit on a day with crew work, whatever hour that is written for; the job itself may be visited', async () => {
+    const visit = (time: number, job: string | null = null) => ({ service: 'Inspection', timing: { date: WED, time, minutes: 60 }, acculynxJobId: job }); const w = world()
+    await w.book('1', WED, TWO, { timing: { date: WED, time: 420, minutes: 60 } }); const no = await w.ask('2', WED, 'Jesus Cazares', visit(900))
+    expect(no.status).toBe(409); expect(no.body.error).toContain(`Jesus Cazares is already on Job 1 with ${TWO} on Wed 3/3.`); expect((await w.ask('1', WED, 'Jesus Cazares', visit(900, 'acx-1'))).status).toBeLessThan(300)
+    expect((await w.ask('3', WED, 'Angel Muro', visit(900))).status).toBeLessThan(300)
+  })
+  it('a person written next to a crew, and a retired crew that still has days', async () => {
+    const w = world(); await w.book('1', WED, ONE); expect((await w.ask('2', WED, 'Crew 3, Jesus Cazares')).body.error).toContain('Jesus Cazares is already on Job 1')
+    w.st.retired = [CREWS[0]]; expect((await w.ask('3', WED, TWO)).body.error).toContain('Jesus Cazares is already on Job 1')
+  })
   it('a canceled entry frees the person', async () => {
     const w = world(); await w.book('1', WED, ONE); w.on.CALENDAR_DB.raw.exec("UPDATE dispatch_jobs SET status='Canceled'"); expect((await w.ask('2', WED, TWO)).status).toBe(202)
   })
@@ -72,6 +82,10 @@ describe('at the write', () => {
   it('who is on the crew can not be read: crew work is refused everywhere', async () => {
     const w = world(); await w.ask('1', WED, TWO); w.st.down = true
     expect((await w.ask('2', THU, TWO)).body.error).toContain('did not say who is on this crew'); expect((await w.apply(1)).error).toContain('did not say who is on this crew'); expect(await w.mail('3', FRI, TWO)).toMatchObject({ ok: false }); expect(w.booked(WED)).toBe(0)
+  })
+  it('then a visit is checked with the last answer: a crew member is still busy, a salesperson can be booked', async () => {
+    const w = world(); await w.book('1', WED, TWO); w.st.down = true; const visit = { service: 'Inspection', acculynxJobId: null }
+    expect((await w.ask('2', WED, 'Jesus Cazares', visit)).body.error).toContain('Jesus Cazares is already on Job 1'); expect((await w.ask('3', WED, 'Bryan', visit)).status).toBeLessThan(300)
   })
   it('an older crew app (no members) and an older Work Orders (no limit): the crew itself is counted as before', async () => {
     const w = world({ crews: CREWS.map(({ id, name }) => ({ id, name })), limit: null }); await w.book('1', WED, ONE); expect((await w.ask('2', WED, TWO)).status).toBe(202); expect((await w.ask('3', WED, ONE)).status).toBe(409)

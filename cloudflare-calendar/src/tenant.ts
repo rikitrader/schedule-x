@@ -25,7 +25,7 @@ export interface Env {
   HUB_PROJECT?: string
   HUB_LOGIN_URL?: string
   // WCPR dispatch board only: the crew app's roster (CrewRpc) and the model that drafts requests from a pasted message.
-  CREW?: { catalog(): Promise<{ crews: Array<{ id: string; name: string; /** Everybody on the crew; an older crew app does not send it. */ members?: Array<{ id: string; name: string }> }> }> }
+  CREW?: { catalog(): Promise<{ crews: Array<{ id: string; name: string; /** Everybody on the crew; an older crew app does not send it. */ members?: Array<{ id: string; name: string }> }>; /** Retired crews that still have days booked. */ retired?: Array<{ id: string; name: string; members?: Array<{ id: string; name: string }> }> }> }
   AI?: Ai
   // WCPR dispatch board: the work-orders app's material check (WorkOrdersRpc.readiness). Absent or failing = "unverified".
   // With SCHEDULE_APPROVAL="on" it also takes every production schedule change for approval (requestSchedule, see dispatch/approval.ts).
