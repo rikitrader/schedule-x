@@ -2,16 +2,16 @@ import './dispatch.css'
 import { $, ApiError, api, guardPanel, toast, type Role, type Session } from './client'
 import { jobDialog, type DialogContext, type Prefill } from './job-dialog'
 import { activityPanel, messagePanel, requestsPanel, systemsPanel } from './panels'
-import { SERVICES, addDays, shortDate, weekday, type Job, type PendingView } from './rules'
+import { SERVICES, addDays, shortDate, weekday, type Job, type PendingView, type RepairCard } from './rules'
 import { draw, focusAgain, forget, markFocus } from './redraw'
-import { UNASSIGNED, applyFilters, applyToPending, boardHtml, esc, foundHtml, legendHtml, onDay, period, plural, sideHtml, stepDay, type Mode } from './view'
+import { UNASSIGNED, applyFilters, applyToPending, applyToRepairs, boardHtml, esc, foundHtml, legendHtml, onDay, period, plural, sideHtml, stepDay, type Mode } from './view'
 
 const timezone = document.body.dataset.timezone || 'America/Los_Angeles'
 const todayIs = () => new Date().toLocaleDateString('sv-SE', { timeZone: timezone })
 const phone = matchMedia('(max-width: 760px)')
 const REFRESH_MS = 60_000
 
-let session: Session; let jobs: Job[] = []; let requests: Job[] = []; let crews: string[] = []; let pending: PendingView[] = []
+let session: Session; let jobs: Job[] = []; let requests: Job[] = []; let crews: string[] = []; let pending: PendingView[] = []; let repairs: RepairCard[] = []
 // At the weekend the board opens on the coming Monday, because that is the week being planned.
 let day = weekday(todayIs()) > 4 ? addDays(todayIs(), 7 - weekday(todayIs())) : todayIs(); let mode: Mode = phone.matches ? 'Day' : 'Week'; let loading = 0
 
@@ -43,11 +43,11 @@ function render() {
   }
   const view = period(mode, day); const filters = { text: $<HTMLInputElement>('find').value, service: $<HTMLSelectElement>('service').value, crew: $<HTMLSelectElement>('crew').value, department: $<HTMLSelectElement>('department').value, canceled: $<HTMLInputElement>('canceled').checked }
   const matching = applyFilters(jobs, filters); const last = addDays(view.from, view.days - 1); const visible = matching.filter((job) => job.date <= last && job.lastDate >= view.from)
-  const live = visible.filter((job) => job.status !== 'Canceled'); const proposed = applyToPending(pending, filters)
+  const live = visible.filter((job) => job.status !== 'Canceled'); const proposed = applyToPending(pending, filters); const preparing = applyToRepairs(repairs, filters)
   const saturday = addDays(view.from, 5); const on = (date: string) => matching.filter((job) => job.status !== 'Canceled' && onDay(job, date)).length + proposed.filter((p) => p.date <= date && p.lastDate >= date).length
-  $('period').textContent = view.title; const board = $('board'); board.className = `grid ${mode.toLowerCase()}`; draw(board, boardHtml(mode, day, todayIs(), visible, canAdd(), proposed))
+  $('period').textContent = view.title; const board = $('board'); board.className = `grid ${mode.toLowerCase()}`; draw(board, boardHtml(mode, day, todayIs(), visible, canAdd(), proposed, preparing))
   $('stats').textContent = `${plural(live.length, 'job')} in view · ${live.filter((job) => job.status === 'Confirmed').length} confirmed · ${live.filter((job) => job.status === 'Complete').length} complete${visible.length > live.length ? ` · ${visible.length - live.length} canceled` : ''}`
-  draw($('legend'), legendHtml(mode, saturday, { saturday: on(saturday), sunday: on(addDays(saturday, 1)) })); draw($('side'), sideHtml(requests, live, canAdd()))
+  draw($('legend'), legendHtml(mode, saturday, { saturday: on(saturday), sunday: on(addDays(saturday, 1)) })); draw($('side'), sideHtml(requests, live, canAdd(), preparing))
   // Search results that are not on screen already; the other filters count for them too, "Show canceled" does not: a canceled job must be findable.
   const other = applyFilters(found, { ...filters, canceled: true }).filter((job) => !visible.some((here) => here.id === job.id)); const words = filters.text.trim()
   $('found').hidden = !words; if (words) draw($('found'), foundFor === words ? foundHtml(shownFound = other, foundMore) : '<p class="muted">Looking on other dates…</p>')
@@ -85,17 +85,17 @@ const NO_DEPARTMENT = 'You do not have a department yet. Ask an administrator fo
 async function load() {
   const turn = ++loading; const view = period(mode, day)
   try {
-    const data = await api<{ jobs: Job[]; requests: Job[]; crews: string[]; pending?: PendingView[]; missing?: Missing[] }>(`/api/dispatch/board?from=${view.from}&to=${view.to}`)
+    const data = await api<{ jobs: Job[]; requests: Job[]; crews: string[]; pending?: PendingView[]; missing?: Missing[]; repairs?: RepairCard[] }>(`/api/dispatch/board?from=${view.from}&to=${view.to}`)
     if (turn !== loading) return // a newer view was asked for while this one was on its way
-    if (![data.jobs, data.requests, data.crews, data.pending ?? [], data.missing ?? []].every(Array.isArray)) throw new Error('Incomplete schedule. Please retry.')
+    if (![data.jobs, data.requests, data.crews, data.pending ?? [], data.missing ?? [], data.repairs ?? []].every(Array.isArray)) throw new Error('Incomplete schedule. Please retry.')
     loadedView = `${view.from}:${view.to}`; failed = ''; loadedAt = new Date()
-    ;({ jobs, requests, crews } = data); pending = data.pending ?? []; fill('crew', 'All crews', [...crews.map((name): [string, string] => [name, name]), [UNASSIGNED, 'Unassigned']]); notice(session.departments.length ? missingText(data.missing ?? []) : NO_DEPARTMENT); $<HTMLButtonElement>('new-job').disabled = false; render(); if ($<HTMLInputElement>('find').value.trim()) searchAll()
+    ;({ jobs, requests, crews } = data); pending = data.pending ?? []; repairs = data.repairs ?? []; fill('crew', 'All crews', [...crews.map((name): [string, string] => [name, name]), [UNASSIGNED, 'Unassigned']]); notice(session.departments.length ? missingText(data.missing ?? []) : NO_DEPARTMENT); $<HTMLButtonElement>('new-job').disabled = false; render(); if ($<HTMLInputElement>('find').value.trim()) searchAll()
   } catch (caught) { if (turn !== loading) return
     // No signal on a roof: the schedule already here stays, and says how old it is. Signed out or no longer allowed: it goes.
     const denied = caught instanceof ApiError && (caught.status === 401 || caught.status === 403)
     if (loadedView === viewKey() && !denied) return notice(`Not updated since ${since()}: the calendar could not be reached. Check again before you change a day. It tries again every minute.`)
     // Other dates without signal: the ones already here stay in memory, so going back to them still shows them.
-    if (denied || !loadedView) { loadedView = ''; jobs = []; requests = []; crews = []; pending = []; $<HTMLButtonElement>('new-job').disabled = true }
+    if (denied || !loadedView) { loadedView = ''; jobs = []; requests = []; crews = []; pending = []; repairs = []; $<HTMLButtonElement>('new-job').disabled = true }
     failed = (caught as Error).message; render(); notice((caught as Error).message, caught instanceof ApiError && caught.status === 401) }
 }
 function go(nextDay: string, nextMode = mode) { day = nextDay; mode = nextMode; failed = ''; render(); void load() }

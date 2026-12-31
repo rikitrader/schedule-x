@@ -37,6 +37,8 @@ export type PendingView = {
   requestId: string; label: string; eventId: string | null; kind: 'book' | 'move' | 'cancel'; source: string; requester: string; reason: string; createdAt: string
   title: string; departmentKey: string; date: string; lastDate: string; allDay: boolean; time: number; minutes: number; assignee: string; service: Service
 }
+/** A repair that Work Orders is still preparing: not a booking, it holds no crew time. */
+export type RepairCard = { id: string; jobNumber: string; done: number; open: Array<'contract' | 'labor' | 'material' | 'day'>; date: string | null }
 export type Opening = { date: string; time: number }
 export type Busy = { start: number; end: number }
 
