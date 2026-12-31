@@ -239,7 +239,7 @@ export async function clashMessage(env: Env, id: string | string[], assignee: st
     const own = await clashMessage(env, id, assignee, slot, visible, share); if (own) return own
     const busy = personBusy(env, id, slot, shared); const taken = await env.CALENDAR_DB.prepare(`${busy.sql} LIMIT 1`).bind(...busy.values).first<{ day: number; person: string; entry: string; full: number }>()
     const entry = taken && await findScheduled(env, taken.entry); if (!entry) return null
-    const job = jobFromRow(entry, timezone(env)); const date = shared.crewWork ? Temporal.Instant.fromEpochMilliseconds(taken.day * 1000).toZonedDateTimeISO(timezone(env)).toPlainDate().toString() : job.date
+    const job = jobFromRow(entry, timezone(env)); const date = shared.crewWork || CREW_WORK.includes(job.service) ? Temporal.Instant.fromEpochMilliseconds(taken.day * 1000).toZonedDateTimeISO(timezone(env)).toPlainDate().toString() : job.date
     const by = assigneeKey(job.assignee) === assigneeKey(taken.person) ? '' : ` with ${job.assignee}`
     return `${taken.person} is already on ${visible(entry.department_key) ? job.title : 'another job'}${by} on ${formatDate(date, { weekday: 'short' })} ${Number(date.slice(5, 7))}/${Number(date.slice(8))}${job.allDay || shared.crewWork || CREW_WORK.includes(job.service) ? '' : `, ${clock(job.time)} to ${clock((job.time + job.minutes) % 1440)}`}. ${taken.full ? `One person can have ${shared.limit === 1 ? '1 repair' : `${shared.limit} repairs`} a day. ` : ''}Somebody on two crews can't be on two jobs the same day. Pick another day or crew.`
   }

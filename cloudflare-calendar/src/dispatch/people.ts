@@ -10,6 +10,8 @@ export type Person = { name: string; others: string[]; all: string[] }
 /** For one booking: the people it keeps busy, the job it is for, and how the day is shared. `limit`: repairs a day (null = not a repair). */
 export type Shared = { people: Person[]; own: string; crewWork: boolean; limit: number | null }
 
+/** Is this a crew, or somebody on one? */
+const onCrew = (crews: Crew[], assignee: string) => { const said = [assigneeKey(assignee), ...crewsIn(assignee).map(assigneeKey)]; return crews.some((crew) => [crew, ...(crew.members ?? [])].some((x) => said.includes(assigneeKey(x.name)))) }
 export function peopleIn(crews: Crew[], assignee: string): Person[] {
   const said = [...new Set([assigneeKey(assignee), ...crewsIn(assignee).map(assigneeKey)])]; const booked = crews.filter((crew) => said.includes(assigneeKey(crew.name)))
   const found = new Map<string, string>()
@@ -29,11 +31,11 @@ export async function crewsNow(env: Env): Promise<Crew[]> {
 }
 export const CREW_WORK = ['Installation', 'Repair']
 /** null = the crew app did not say who is on the crew, so this may not be booked. A visit that is no crew work is then checked with the last
- *  answer it gave, so a salesperson's appointment does not wait for the crew app. */
+ *  answer it gave: somebody who is on no crew there (a salesperson's appointment) does not wait for the crew app, crew people do. */
 export async function sharedOf(env: Env, assignee: string, service: string | null | undefined, own: string | null | undefined, limit?: number): Promise<Shared | null> {
   const crewWork = CREW_WORK.includes(service ?? ''); const shared = { own: own ?? '', crewWork, limit: service === 'Repair' ? limit ?? 1 : null }
   if (!env.CREW || !assignee.trim()) return { ...shared, people: [] }
   try { return { ...shared, people: peopleIn(await crewsNow(env), assignee) } }
-  catch (caught) { console.error('crew_people_failed', String(caught).slice(0, 200)); return crewWork || !known ? null : { ...shared, people: peopleIn(known, assignee) } }
+  catch (caught) { console.error('crew_people_failed', String(caught).slice(0, 200)); return crewWork || !known || onCrew(known, assignee) ? null : { ...shared, people: [] } }
 }
 export const PEOPLE_UNREAD = 'The Crew app did not say who is on this crew, so nobody can tell if one of them is already booked. Nothing was saved. Try again in a minute.'

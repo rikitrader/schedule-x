@@ -58,6 +58,7 @@ describe('one person, one day', () => {
     await w.book('1', WED, TWO, { timing: { date: WED, time: 420, minutes: 60 } }); const no = await w.ask('2', WED, 'Jesus Cazares', visit(900))
     expect(no.status).toBe(409); expect(no.body.error).toContain(`Jesus Cazares is already on Job 1 with ${TWO} on Wed 3/3.`); expect((await w.ask('1', WED, 'Jesus Cazares', visit(900, 'acx-1'))).status).toBeLessThan(300)
     expect((await w.ask('3', WED, 'Angel Muro', visit(900))).status).toBeLessThan(300)
+    const v = world(); await v.book('1', '2027-03-02', TWO, { timing: { date: '2027-03-02', lastDate: THU, time: null } }); expect((await v.ask('2', WED, 'Jesus Cazares', visit(900))).body.error).toContain('on Wed 3/3.')
   })
   it('a person written next to a crew, and a retired crew that still has days', async () => {
     const w = world(); await w.book('1', WED, ONE); expect((await w.ask('2', WED, 'Crew 3, Jesus Cazares')).body.error).toContain('Jesus Cazares is already on Job 1')
@@ -83,9 +84,9 @@ describe('at the write', () => {
     const w = world(); await w.ask('1', WED, TWO); w.st.down = true
     expect((await w.ask('2', THU, TWO)).body.error).toContain('did not say who is on this crew'); expect((await w.apply(1)).error).toContain('did not say who is on this crew'); expect(await w.mail('3', FRI, TWO)).toMatchObject({ ok: false }); expect(w.booked(WED)).toBe(0)
   })
-  it('then a visit is checked with the last answer: a crew member is still busy, a salesperson can be booked', async () => {
+  it('then nobody on a crew gets a visit either, and a salesperson can be booked', async () => {
     const w = world(); await w.book('1', WED, TWO); w.st.down = true; const visit = { service: 'Inspection', acculynxJobId: null }
-    expect((await w.ask('2', WED, 'Jesus Cazares', visit)).body.error).toContain('Jesus Cazares is already on Job 1'); expect((await w.ask('3', WED, 'Bryan', visit)).status).toBeLessThan(300)
+    expect((await w.ask('2', THU, 'Jesus Cazares', visit)).body.error).toContain('did not say who is on this crew'); expect((await w.ask('3', WED, 'Bryan', visit)).status).toBeLessThan(300)
   })
   it('an older crew app (no members) and an older Work Orders (no limit): the crew itself is counted as before', async () => {
     const w = world({ crews: CREWS.map(({ id, name }) => ({ id, name })), limit: null }); await w.book('1', WED, ONE); expect((await w.ask('2', WED, TWO)).status).toBe(202); expect((await w.ask('3', WED, ONE)).status).toBe(409)
