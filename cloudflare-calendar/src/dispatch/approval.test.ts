@@ -3,6 +3,7 @@ import worker, { DispatchRpc } from '../worker'
 import type { Env } from '../tenant'
 import { __resetHubCache } from '../hub'
 import { reconcilePending } from './approved'
+import { tentative } from './rules'
 import { runAccuLynxSync, type OutboxFn } from '../acculynx-sync'
 import { calendarSchema, createD1 } from '../test/d1'
 import { sha256 } from '../util'
@@ -246,6 +247,16 @@ it('a proposal Work Orders closed while the board was unreachable stops showing'
   const job = await booked(); const made = await dispatch('PUT', `/jobs/${job.id}`, { timing: { date: '2027-03-03', time: 540, minutes: 120 }, reason: 'Rain' }); const id = made.body.pending.requestId
   env.WORKORDERS = { ...workOrders(), requestStatus: async (ids: string[]) => ids.map((x) => ({ id: x, status: 'rejected' })) } as never
   expect(await reconcilePending(env)).toEqual({ cleared: 1 }); expect(count(`SELECT COUNT(*) FROM pending_changes WHERE request_id='${id}' AND status='waiting'`)).toBe(0)
+})
+
+it('F1 a waiting change is TENTATIVE with its deadline: from the answer, and for older ones from the next status check', async () => {
+  const until = Date.UTC(2027, 0, 11, 23, 0); const seen = async () => (await dispatch('GET', '/board?from=2027-03-01&to=2027-03-07')).body.pending as Array<{ holdUntil: number | null }>
+  env.WORKORDERS = { ...workOrders(), requestSchedule: async () => ({ id: 'CR-HOLD01', status: 'waiting', message: 'Waiting.', holdUntil: until }) } as never
+  expect((await dispatch('POST', '/jobs', { ...install('Reroof Ruiz', '2027-03-02'), reason: 'Customer is ready' })).status).toBe(202)
+  expect((await seen())[0].holdUntil).toBe(until); expect(tentative({ holdUntil: until })).toBe('TENTATIVE until Mon 1/11, 3:00 PM'); expect(tentative({ holdUntil: null })).toBe('TENTATIVE')
+  // Another deadline (one more day), or one the calendar never got: read with the status. Nonsense is not stored.
+  const status = (holdUntil: unknown) => { env.WORKORDERS = { ...workOrders(), requestStatus: async (ids: string[]) => ids.map((id) => ({ id, status: 'waiting', holdUntil })) } as never; return reconcilePending(env) }
+  await status(until + 86_400_000); expect((await seen())[0].holdUntil).toBe(until + 86_400_000); await status('soon'); await status(null); expect((await seen())[0].holdUntil).toBe(until + 86_400_000)
 })
 
 it('a typed AccuLynx job number links the job, so Work Orders knows which one to approve', async () => {
