@@ -1,5 +1,5 @@
 // Board rendering: pure functions from state to markup, so the same view draws on screen and on paper.
-import { SERVICES, addDays, cityOf, clock, formatDate, shortDate, weekday, type Job, type PendingView } from './rules'
+import { SERVICES, addDays, cityOf, clock, formatDate, shortDate, tentative, weekday, type Job, type PendingView } from './rules'
 
 export type Mode = 'Day' | 'Week' | 'Month'
 export type Filters = { text: string; service: string; crew: string; department: string; canceled?: boolean }
@@ -43,17 +43,17 @@ const off = (job: Job) => (job.status === 'Canceled' ? ' is-canceled' : '')
 const timeLabel = (job: Job, date: string) => (job.allDay ? 'All day' : job.date < date ? 'Continues' : clock(job.time))
 function card(job: Job, date: string) {
   return `<button type="button" class="job ${tone(job)}${off(job)}" data-job="${esc(job.id)}"><span class="job-top">${timeLabel(job, date)} · <span>${job.service}</span></span><b>${esc(job.title)}</b><span class="job-city">${esc(cityOf(job.location) || 'No address')}</span>
-    <small><span>${esc(job.assignee || 'Unassigned')}</span><span class="state state-${job.status.replace(' ', '-').toLowerCase()}">${job.status}</span></small>${(job.pending ?? []).map((p) => `<span class="pending-badge">Pending approval ${esc(p.label)}</span>`).join('')}</button>`
+    <small><span>${esc(job.assignee || 'Unassigned')}</span><span class="state state-${job.status.replace(' ', '-').toLowerCase()}">${job.status}</span></small>${(job.pending ?? []).map((p) => `<span class="pending-badge">${esc(p.kind === 'cancel' ? 'Pending approval' : tentative(p))} · ${esc(p.label)}</span>`).join('')}</button>`
 }
 /** Where a change waiting in Work Orders would put the job: a dashed card, not a booking. */
 function ghost(p: PendingView) {
-  const inner = `<span class="job-top">${p.allDay ? 'All day' : clock(p.time)} · <span>${p.service}</span></span><b>${esc(p.title)}</b><small><span>${esc(p.assignee || 'Unassigned')}</span></small><span class="pending-badge">Proposed · ${esc(p.label)}</span>`
-  return p.eventId ? `<button type="button" class="job ghost" data-job="${esc(p.eventId)}">${inner}</button>` : `<div class="job ghost" title="New booking waiting for approval in Work Orders">${inner}</div>`
+  const inner = `<span class="job-top">${p.allDay ? 'All day' : clock(p.time)} · <span>${p.service}</span></span><b>${esc(p.title)}</b><small><span>${esc(p.assignee || 'Unassigned')}</span></small><span class="pending-badge">${esc(tentative(p))} · ${esc(p.label)}</span>`
+  return p.eventId ? `<button type="button" class="job ghost" data-job="${esc(p.eventId)}">${inner}</button>` : `<div class="job ghost" title="Tentative: waiting for approval in Work Orders">${inner}</div>`
 }
 const chip = (job: Job, date: string) => `<button type="button" class="chip ${tone(job)}${off(job)}" data-job="${esc(job.id)}" title="${esc(`${timeLabel(job, date)} · ${job.title} · ${job.service}${job.status === 'Canceled' ? ' · Canceled' : ''}`)}">${job.allDay || job.date < date ? '' : `${clock(job.time)} `}${esc(job.title)}</button>`
 
 function ghostChip(p: PendingView) {
-  const text = `Proposed: ${p.allDay ? '' : `${clock(p.time)} `}${esc(p.title)}`; const title = `title="${esc(`${p.title} · waiting for approval, ${p.label}`)}"`
+  const text = `TENTATIVE: ${p.allDay ? '' : `${clock(p.time)} `}${esc(p.title)}`; const title = `title="${esc(`${p.title} · ${tentative(p)}, waiting for approval, ${p.label}`)}"`
   return p.eventId ? `<button type="button" class="chip ghost" data-job="${esc(p.eventId)}" ${title}>${text}</button>` : `<span class="chip ghost" ${title}>${text}</span>`
 }
 
@@ -61,7 +61,7 @@ export function boardHtml(mode: Mode, day: string, today: string, jobs: Job[], c
   const view = period(mode, day); const month = mode === 'Month'
   return Array.from({ length: view.days }, (_, index) => {
     const date = addDays(view.from, index); const list = jobs.filter((job) => onDay(job, date)); const live = list.filter((job) => job.status !== 'Canceled').length; const proposed = pending.filter((p) => p.kind !== 'cancel' && p.date <= date && p.lastDate >= date); const classes = ['col', date === today ? 'is-today' : '', month && date.slice(0, 7) !== day.slice(0, 7) ? 'outside' : ''].filter(Boolean).join(' ')
-    const head = `<button type="button" class="date" data-date="${date}" aria-label="${formatDate(date, { weekday: 'long', month: 'long', day: 'numeric' })}, ${plural(live, 'job')}${proposed.length ? `, ${proposed.length} proposed` : ''}"><span>${formatDate(date, { weekday: 'short' })}</span><b>${Number(date.slice(8))}</b>${month ? (live + proposed.length ? `<em>${live + proposed.length}</em>` : '') : `<i>${plural(live, 'job')}</i>`}</button>`
+    const head = `<button type="button" class="date" data-date="${date}" aria-label="${formatDate(date, { weekday: 'long', month: 'long', day: 'numeric' })}, ${plural(live, 'job')}${proposed.length ? `, ${proposed.length} tentative` : ''}"><span>${formatDate(date, { weekday: 'short' })}</span><b>${Number(date.slice(8))}</b>${month ? (live + proposed.length ? `<em>${live + proposed.length}</em>` : '') : `<i>${plural(live, 'job')}</i>`}</button>`
     const chips = month ? [...list.map((job) => chip(job, date)), ...proposed.map(ghostChip)] : []
     if (month) return `<div class="${classes}">${head}${chips.slice(0, 4).join('')}${chips.length > 4 ? `<button type="button" class="more" data-date="${date}">+${chips.length - 4} more</button>` : ''}</div>`
     const empty = list.length || proposed.length || mode === 'Week' ? '' : '<p class="empty">No jobs this day.</p>'

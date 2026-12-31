@@ -1,5 +1,5 @@
 import { ApiError, api, closePanel, holdText, openPanel, panelError, toast, type Department } from './client'
-import { CLOSEOUT, SERVICES, STATUSES, clock, shortDate, type Job, type Opening, type Status } from './rules'
+import { CLOSEOUT, SERVICES, STATUSES, clock, shortDate, tentative, type Job, type Opening, type Status } from './rules'
 import { esc, icon } from './view'
 
 export type DialogContext = { departments: Department[]; crews: string[]; canEdit(department: string): boolean; canLead(department: string): boolean; onSaved(job: Job | null, openJob?: string): void; /** The job as it is now, from the server. null = it is gone. */ latest(job: Job): Promise<Job | null> }
@@ -40,7 +40,7 @@ export function jobDialog(ctx: DialogContext, job: Job | null, prefill: Prefill 
   const root = openPanel(!job ? (prefill.date === '' ? 'New request' : 'New job') : prefill.date ? 'Review proposed slot' : job.request ? 'Request details' : 'Job details', `
     ${job ? `<div class="quick">${phone ? `<a class="button" href="tel:${phone}">Call</a>` : ''}${job.location ? `<a class="button" target="_blank" rel="noopener" href="https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(job.location)}">${icon('pin')} Directions</a>` : ''}${chat ? `<a class="button" target="_blank" rel="noopener" href="${esc(chat)}">Open chat</a>` : ''}${next ? `<button type="button" class="primary" id="next-step">${next.label}</button>` : ''}</div>` : ''}
     ${prefill.hint ? `<p class="hint">${esc(prefill.hint)}</p>` : ''}
-    ${job?.pending?.length ? job.pending.map((p) => `<p class="hint pending-hint"><b>Pending approval ${esc(p.label)}</b>: ${p.kind === 'cancel' ? 'cancel' : `${esc(shortDate(p.date))}${p.allDay ? ', all day' : `, ${clock(p.time)}`}${p.assignee ? `, ${esc(p.assignee)}` : ''}`}. Asked by ${esc(p.requester)}: ${esc(p.reason)}. The schedule below stays as it is until Work Orders approves.</p>`).join('') : ''}
+    ${job?.pending?.length ? job.pending.map((p) => `<p class="hint pending-hint"><b>${p.kind === 'cancel' ? 'Pending approval' : esc(tentative(p))} · ${esc(p.label)}</b>: ${p.kind === 'cancel' ? 'cancel' : `${esc(shortDate(p.date))}${p.allDay ? ', all day' : `, ${clock(p.time)}`}${p.assignee ? `, ${esc(p.assignee)}` : ''}`}. Asked by ${esc(p.requester)}: ${esc(p.reason)}. The schedule below stays as it is until Work Orders approves.</p>`).join('') : ''}
     <form id="job-form" novalidate><fieldset${edit ? '' : ' disabled'}>
       <label>Job or customer<input name="title" maxlength="200" autocomplete="off" value="${esc(value.title)}"></label>
       <label>City or address<input name="location" maxlength="300" autocomplete="off" value="${esc(value.location)}"></label>

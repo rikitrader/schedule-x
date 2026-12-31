@@ -1,11 +1,11 @@
 /// <reference types="@cloudflare/workers-types" />
 // Work Orders' answer to a calendar request (DispatchRpc, service binding only; no HTTP route reaches these).
 // applyApprovedChange writes the approved schedule on the board, once per request id; clearPending drops a rejected,
-// expired or withdrawn proposal so its "Pending approval" badge goes away.
+// expired or withdrawn proposal so its "TENTATIVE" badge goes away.
 import { Temporal } from 'temporal-polyfill'
 import { employeeMode, employeeWorkspace, timezone, wcprKit, type Env } from '../tenant'
 import { ClientError } from '../util'
-import { crLabel, scheduleOf, logStatement, type Proposal } from './approval'
+import { crLabel, isHold, scheduleOf, logStatement, type Proposal } from './approval'
 import { SERVICES, cleanAssignee, clock, guessService, shortDate, type Service } from './rules'
 import type { SyncedEvent } from '../acculynx-sync'
 import * as store from './store'
@@ -125,7 +125,10 @@ export async function reconcilePending(env: Env) {
   const ids = (await env.CALENDAR_DB.prepare("SELECT request_id FROM pending_changes WHERE status='waiting' ORDER BY random() LIMIT 50").all<{ request_id: string }>()).results.map((row) => row.request_id)
   if (!ids.length) return { cleared: 0 }
   const answers = await env.WORKORDERS.requestStatus(ids); let cleared = 0
-  for (const answer of Array.isArray(answers) ? answers : []) if (ids.includes(answer?.id) && ['rejected', 'expired', 'withdrawn', 'replaced'].includes(answer.status)) { await clearPending(env, { requestId: answer.id, status: answer.status }); cleared += 1 }
+  for (const answer of Array.isArray(answers) ? answers : [])
+    if (ids.includes(answer?.id) && ['rejected', 'expired', 'withdrawn', 'replaced'].includes(answer.status)) { await clearPending(env, { requestId: answer.id, status: answer.status }); cleared += 1 }
+    // Asked before days had a deadline, or its deadline moved: the board shows the one Work Orders keeps.
+    else if (ids.includes(answer?.id) && answer.status === 'waiting' && isHold(answer.holdUntil)) await env.CALENDAR_DB.prepare("UPDATE pending_changes SET proposed_json=json_set(proposed_json,'$.holdUntil',?) WHERE request_id=? AND status='waiting' AND json_extract(proposed_json,'$.holdUntil') IS NOT ?").bind(answer.holdUntil, answer.id, answer.holdUntil).run()
   return { cleared }
 }
 

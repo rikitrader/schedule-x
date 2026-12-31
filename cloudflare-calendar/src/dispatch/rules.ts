@@ -36,7 +36,11 @@ export type Job = {
 export type PendingView = {
   requestId: string; label: string; eventId: string | null; kind: 'book' | 'move' | 'cancel'; source: string; requester: string; reason: string; createdAt: string
   title: string; departmentKey: string; date: string; lastDate: string; allDay: boolean; time: number; minutes: number; assignee: string; service: Service
+  /** When the days are free again unless somebody accepts (ms). */
+  holdUntil?: number | null
 }
+/** "TENTATIVE until Mon 1/11, 3:00 PM", in Los Angeles. */
+export const tentative = (p: Pick<PendingView, 'holdUntil'>) => `TENTATIVE${p.holdUntil ? ` until ${new Date(p.holdUntil).toLocaleString('en-US', { timeZone: 'America/Los_Angeles', weekday: 'short', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit' }).replace(/^(\w+), /u, '$1 ')}` : ''}`
 export type Opening = { date: string; time: number }
 export type Busy = { start: number; end: number }
 

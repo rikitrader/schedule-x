@@ -20,7 +20,7 @@ it('C3 canceled jobs show when asked for, marked, and are never counted as booke
 
 it('C10 proposals are in the month and obey the search and the filters; a removal is not a proposal to draw', () => {
   const pending = [proposal('Pat <b>'), proposal('Sam', { eventId: 'e1' }), proposal('Gone', { kind: 'cancel' })]; const html = boardHtml('Month', DAY, DAY, [], false, pending)
-  expect(html).toContain('Proposed: Pat &lt;b&gt;'); expect(html).toContain('data-job="e1"'); expect(html).not.toContain('Gone'); expect(html).toContain('0 jobs, 2 proposed')
+  expect(html).toContain('TENTATIVE: Pat &lt;b&gt;'); expect(html).toContain('data-job="e1"'); expect(html).not.toContain('Gone'); expect(html).toContain('0 jobs, 2 tentative')
   expect(applyToPending(pending, { ...all, text: 'pat' }).map((p) => p.title)).toEqual(['Pat <b>']); expect(applyToPending(pending, { ...all, service: 'Repair' })).toEqual([]); expect(applyToPending(pending, { ...all, crew: 'Crew B' })).toEqual([]); expect(applyToPending(pending, { ...all, department: 'sales' })).toEqual([])
 })
 
