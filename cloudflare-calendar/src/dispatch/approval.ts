@@ -1,7 +1,7 @@
 /// <reference types="@cloudflare/workers-types" />
 // Schedule approval gate (WCPR). With SCHEDULE_APPROVAL="on" and the WORKORDERS binding, a change to a PRODUCTION job is
 // not saved on the board: it goes to Work Orders (requestSchedule) and waits there as a calendar request (CR-XXXXXX).
-// The board keeps the live job as it was and shows the proposal as "Pending approval". Work Orders applies an accepted
+// The board keeps the live job as it was and shows the proposal as "TENTATIVE". Work Orders applies an accepted
 // change through DispatchRpc.applyApprovedChange and clears a rejected one through DispatchRpc.clearPending.
 // Cancels (and deletes) are never held: they are logged in Work Orders, then applied at once. When Work Orders cannot
 // be reached, or refuses, nothing is written (fail closed), except a cancel: it is applied anyway and its Work Orders log
@@ -26,9 +26,9 @@ export type ScheduleRequest = {
   offDayReason?: string | null
   crewAssignmentIds?: string[]
 }
-export type ScheduleAnswer = { id: string | null; status: 'waiting' | 'applied_immediately' | 'refused'; message: string; /** Refused, and what is on the board stays: only a person changes crew dates here. */ keep?: boolean }
+export type ScheduleAnswer = { id: string | null; status: 'waiting' | 'applied_immediately' | 'refused'; message: string; /** Refused, and what is on the board stays: only a person changes crew dates here. */ keep?: boolean; /** Waiting: when its days are free again unless somebody accepts (ms). */ holdUntil?: number | null }
 export type GateSource = 'board' | 'bulk' | 'api' | 'acculynx'
-export type Outcome = { kind: 'apply' } | { kind: 'pending'; requestId: string; message: string } | { kind: 'refused'; message: string; keep?: boolean } | { kind: 'unreachable'; message: string }
+export type Outcome = { kind: 'apply' } | { kind: 'pending'; requestId: string; message: string; holdUntil?: number } | { kind: 'refused'; message: string; keep?: boolean } | { kind: 'unreachable'; message: string }
 export type Schedule = { date: string; days: number; time: number | null; minutes: number }
 
 /** The gate is on where the flag is. Without the Work Orders binding it fails closed (every production change: 503). */
@@ -94,6 +94,7 @@ export const lastDateOf = (schedule: Schedule) => (schedule.time === null ? Temp
 /** Small stable hash for source references and job versions (FNV-1a, 32 bit, hex). */
 export function fnv(text: string) { let h = 0x811c9dc5; for (let i = 0; i < text.length; i += 1) { h ^= text.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0 } return h.toString(16).padStart(8, '0') }
 
+export const isHold = (value: unknown): value is number => typeof value === 'number' && Number.isInteger(value) && value > 0
 export async function askWorkOrders(env: Env, request: ScheduleRequest): Promise<Outcome> {
   let answer: ScheduleAnswer
   try {
@@ -106,7 +107,7 @@ export async function askWorkOrders(env: Env, request: ScheduleRequest): Promise
   if (answer.status === 'refused') return { kind: 'refused', message: message || 'Work Orders refused this change. Nothing was saved.', ...(answer.keep === true ? { keep: true } : {}) }
   if (answer.status === 'applied_immediately') return { kind: 'apply' }
   if (typeof answer.id !== 'string' || !REQUEST_ID.test(answer.id)) return { kind: 'unreachable', message: UNREACHABLE }
-  return { kind: 'pending', requestId: answer.id, message }
+  return { kind: 'pending', requestId: answer.id, message, ...(isHold(answer.holdUntil) ? { holdUntil: answer.holdUntil } : {}) }
 }
 
 /** Work Orders' day rule for crew work (an installation: only the start date). `reason`: a written reason (an emergency) would let it wait for an owner. */
@@ -177,7 +178,7 @@ export async function gate(env: Env, input: GateInput, now: string): Promise<Out
   if (unlogged) statements.push(env.CALENDAR_DB.prepare("INSERT INTO unlogged_cancels (id,request_json,status,attempts,created_at,updated_at) VALUES (?,?,'waiting',0,?,?)").bind(crypto.randomUUID(), JSON.stringify(request), now, now))
   if (outcome.kind === 'pending') {
     // The proposal remembers the board version it was made on: once the job moves past it, it can no longer be applied.
-    const proposal = { ...input.proposal, baseVersion: await boardVersion(env, input.eventId) }
+    const proposal = { ...input.proposal, baseVersion: await boardVersion(env, input.eventId), ...(outcome.holdUntil ? { holdUntil: outcome.holdUntil } : {}) }
     // One waiting proposal per job: a newer one replaces the older (Work Orders replaces the same job + crew already).
     if (input.eventId) statements.push(...clearWaiting(env, input.eventId, 'replaced', now, outcome.requestId))
     statements.push(env.CALENDAR_DB.prepare('INSERT OR IGNORE INTO pending_changes (request_id,workspace_id,event_id,planned_id,source,source_ref,kind,proposed_json,original_json,requester,reason,status,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,\'waiting\',?)')
@@ -213,8 +214,8 @@ export async function openProposals(env: Env, visible: (department: string) => b
   const rows = await env.CALENDAR_DB.prepare("SELECT request_id,event_id,planned_id,kind,source,proposed_json,requester,reason,created_at FROM pending_changes WHERE workspace_id=? AND status='waiting' ORDER BY created_at").bind(employeeWorkspace(env)).all<PendingRow>()
   const out: PendingView[] = []
   for (const row of rows.results) {
-    const view = (JSON.parse(row.proposed_json) as Proposal).view; if (!view || !visible(view.departmentKey)) continue
-    out.push({ ...view, requestId: row.request_id, label: crLabel(row.request_id), eventId: row.event_id, kind: row.kind, source: row.source, requester: row.requester.replace(/\s*<[^>]*>$/u, '') || row.requester, reason: row.reason, createdAt: row.created_at })
+    const { view, holdUntil } = JSON.parse(row.proposed_json) as Proposal & { holdUntil?: number }; if (!view || !visible(view.departmentKey)) continue
+    out.push({ ...view, requestId: row.request_id, label: crLabel(row.request_id), eventId: row.event_id, kind: row.kind, source: row.source, requester: row.requester.replace(/\s*<[^>]*>$/u, '') || row.requester, reason: row.reason, createdAt: row.created_at, holdUntil: isHold(holdUntil) ? holdUntil : null })
   }
   return out
 }

@@ -5,6 +5,7 @@ import { ClientError } from '../util'
 import { approvalOn, clearWaiting, logStatement, PRODUCTION_SERVICES } from './approval'
 import { checkMaterial, ACCULYNX_JOB_ID, needsMaterialCheck } from './material'
 import { SERVICES, cleanAssignee, clock, redactMoney, shortDate, type Service } from './rules'
+import { PEOPLE_UNREAD, sharedOf } from './people'
 import * as store from './store'
 import { offDayReason, workingDays } from './work-calendar'
 
@@ -73,10 +74,12 @@ export async function bookFromEmail(env: Env, b: EmailBooking): Promise<BookingR
   const own = allDayIds(b.ref)
   const gone = (Array.isArray(b.replaces) ? b.replaces : []).filter((id) => typeof id === 'string' && !own.includes(id)).slice(0, 14)
   const excluded = [...own, ...gone]
-  const share = store.shareOf(env, b.repairsPerDay, service, b.acculynxId, dates)
+  const share = store.shareOf(env, b.repairsPerDay, service, b.acculynxId, dates); const shared = await sharedOf(env, assignee, service, b.acculynxId, share?.limit)
+  if (!shared) return { ok: false, error: PEOPLE_UNREAD }
+  if (shared.driver) return { ok: false, error: shared.driver }
   // Friendly answer first; the transaction below re-checks everything, so a booking that slips in between is still refused.
   for (const day of days) {
-    const clash = await store.clashMessage(env, excluded, assignee, day.slot, () => true, share)
+    const clash = await store.clashMessage(env, excluded, assignee, day.slot, () => true, share, shared)
     if (clash) return { ok: false, error: clash }
   }
   const acculynxId = b.acculynxId ? String(b.acculynxId) : null
@@ -95,7 +98,7 @@ export async function bookFromEmail(env: Env, b: EmailBooking): Promise<BookingR
     const row = existing.get(day.id)
     const job: store.Saved = { id: day.id, departmentKey: DEPARTMENT, title: clip(b.title, 200), location: clip(b.location, 300), description: '', notes: [clip(b.notes, 2500), dates.length > 1 ? `Day ${i + 1} of ${dates.length}` : ''].filter(Boolean).join('\n'), service, assignee, status: 'Scheduled', urgent: false, closeout: {}, minutes: b.minutes, acculynxJobId: acculynxId, materialCheck: material?.state ?? null }
     // Same clash rule as a dispatcher's save, except this booking's own days (a move may overlap itself).
-    const free = store.slotFree(env, excluded, assignee, day.slot, share && { ...share, days: [share.days[i]] })
+    const free = store.slotFree(env, excluded, assignee, day.slot, share && { ...share, days: [share.days[i]] }, shared)
     const same = row ? store.unchanged(env, row) : { sql: 'NOT EXISTS (SELECT 1 FROM calendar_events WHERE workspace_id=? AND id=?)', values: [employeeWorkspace(env), day.id] }
     checks.push(env.CALENDAR_DB.prepare(`DELETE FROM calendar_audit_log WHERE id=? AND NOT (${free.sql} AND ${same.sql})`).bind(marker, ...free.values, ...same.values))
     writes.push(...(row ? store.updateStatements(env, row, { ...job, closeout: JSON.parse(row.closeout_json) as store.Saved['closeout'] }, day.slot, live, now) : store.createStatements(env, job, day.slot, live, now)))
@@ -111,7 +114,7 @@ export async function bookFromEmail(env: Env, b: EmailBooking): Promise<BookingR
   const results = await env.CALENDAR_DB.batch([auditStatement(env, marker, b.by, moved ? 'job.updated' : 'job.created', days[0].id, { title: clip(b.title, 200), changes }, now), ...checks, ...writes, ...logged])
   const landed = Number(results[0].meta.changes) === 1 && results.slice(1, 1 + checks.length).every((result) => Number(result.meta.changes) === 0)
   if (!landed) {
-    for (const day of days) { const clash = await store.clashMessage(env, excluded, assignee, day.slot, () => true, share); if (clash) return { ok: false, error: clash } }
+    for (const day of days) { const clash = await store.clashMessage(env, excluded, assignee, day.slot, () => true, share, shared); if (clash) return { ok: false, error: clash } }
     return { ok: false, error: 'Nothing was booked: someone changed the board at the same moment. Send it again.' }
   }
   return { ok: true, ids: days.map((day) => day.id), when, moved, material: material?.state ?? 'not needed' }

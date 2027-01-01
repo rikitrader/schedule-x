@@ -4,7 +4,8 @@ import { toZoned } from '../event-time'
 import { employeeWorkspace, timezone, type Env } from '../tenant'
 import { ClientError } from '../util'
 import { fnv } from './approval'
-import { BUFFER_MINUTES, NAME_LETTERS, SEARCH_DAYS, assigneeKey, clock, crewsIn, guessService, nameKey, shortDate, streetKey, type Busy, type Closeout, type Job, type Service, type Status } from './rules'
+import { CREW_WORK, crewsNow, peopleIn, type Crew, type Shared } from './people'
+import { BUFFER_MINUTES, NAME_LETTERS, SEARCH_DAYS, assigneeKey, clock, crewsIn, formatDate, guessService, nameKey, shortDate, streetKey, type Busy, type Closeout, type Job, type Service, type Status } from './rules'
 
 export type ScheduleRow = {
   id: string; department_key: string; title: string; start_at: string; end_at: string; is_all_day: number; description: string; location: string; revision: number
@@ -90,24 +91,31 @@ export async function searchJobs(env: Env, departments: string[], words: string[
   return jobs.slice(0, max)
 }
 
-/** What an assignee already has in the days the next opening is looked for in, whatever department it sits in. `beside`: a repair of this
+/** What an assignee already has in the days the next opening is looked for in, whatever department it sits in; for a crew also what its
+ *  people have with their other crews or on their own. `beside`: a repair of this
  *  AccuLynx job is looking; another repair without a start time is not in its way (Work Orders counts them). */
 export async function busyTimes(env: Env, assignee: string, now: number, days = SEARCH_DAYS, beside: string | null = null): Promise<Busy[]> {
-  const rows = await env.CALENDAR_DB.prepare(`SELECT start_ts AS start, end_ts AS end FROM ${SCHEDULE} s WHERE workspace_id=? AND s.who=? AND status<>'Canceled' AND start_at>=? AND start_at<? AND start_ts<? AND end_ts>?${beside ? " AND NOT (s.is_all_day=1 AND s.service='Repair' AND s.acculynx_job_id IS NOT NULL AND s.acculynx_job_id<>?)" : ''}`)
-    .bind(employeeWorkspace(env), assigneeKey(assignee), isoDay(now - LOOKBACK), isoDay(now + (days + 3) * 86400), now + (days + 1) * 86400, now - BUFFER_MINUTES * 60, ...(beside ? [beside] : [])).all<Busy>()
-  return rows.results
+  const rows = await env.CALENDAR_DB.prepare(`SELECT start_ts AS start, end_ts AS end, s.who<>? AND s.service IN ('${CREW_WORK.join("','")}') AS whole FROM ${SCHEDULE} s WHERE workspace_id=? AND (s.who=? OR EXISTS (SELECT 1 FROM json_each(?) c WHERE instr(s.crews,','||c.value||',')>0)) AND status<>'Canceled' AND start_at>=? AND start_at<? AND start_ts<? AND end_ts>?${beside ? " AND NOT (s.is_all_day=1 AND s.service='Repair' AND s.acculynx_job_id IS NOT NULL AND s.acculynx_job_id<>?)" : ''}`)
+    .bind(assigneeKey(assignee), employeeWorkspace(env), assigneeKey(assignee), JSON.stringify(peopleIn(await crewList(env), assignee).flatMap((person) => person.others)), isoDay(now - LOOKBACK), isoDay(now + (days + 3) * 86400), now + (days + 1) * 86400, now - BUFFER_MINUTES * 60, ...(beside ? [beside] : [])).all<Busy & { whole: number }>()
+  // Their crew work with another crew takes the whole day, as `personBusy` says on saving.
+  const midnight = (ts: number, add: number) => Temporal.Instant.fromEpochMilliseconds(ts * 1000).toZonedDateTimeISO(timezone(env)).toPlainDate().add({ days: add }).toZonedDateTime({ timeZone: timezone(env) }).epochMilliseconds / 1000
+  return rows.results.map(({ start, end, whole }) => (whole ? { start: midnight(start, 0), end: midnight(end - 1, 1) } : { start, end }))
 }
 
 /** People and crews seen on the schedule lately, plus the crew app's active crews. */
-let crewCache: { at: number; names: string[] } | null = null
+let crewCache: { at: number; crews: Crew[] } | null = null
+/** For suggestions and lists only, up to five minutes old. A save asks the crew app again (people.ts sharedOf). */
+async function crewList(env: Env) {
+  if (env.CREW && (!crewCache || Date.now() - crewCache.at > 300_000)) {
+    try { crewCache = { at: Date.now(), crews: await crewsNow(env) } }
+    catch (caught) { console.error('crew_catalog_failed', String(caught).slice(0, 200)) }
+  }
+  return env.CREW ? crewCache?.crews ?? [] : []
+}
 export async function assignees(env: Env) {
   const since = isoDay(Date.now() / 1000 - 120 * 86400)
   const rows = await env.CALENDAR_DB.prepare("SELECT DISTINCT assignee AS name FROM dispatch_schedule WHERE workspace_id=? AND start_at>=? AND assignee<>''").bind(employeeWorkspace(env), since).all<{ name: string }>()
-  if (env.CREW && (!crewCache || Date.now() - crewCache.at > 300_000)) {
-    try { crewCache = { at: Date.now(), names: (await env.CREW.catalog()).crews.map((crew) => crew.name) } }
-    catch (caught) { console.error('crew_catalog_failed', String(caught).slice(0, 200)) }
-  }
-  return [...new Set([...rows.results.map((row) => row.name), ...(crewCache?.names ?? [])])].sort((a, b) => a.localeCompare(b))
+  return [...new Set([...rows.results.map((row) => row.name), ...(await crewList(env)).filter((crew) => !crew.retired).map((crew) => crew.name)])].sort((a, b) => a.localeCompare(b))
 }
 
 // ---- Writing. Every save is one D1 batch (a transaction): the slot check and the write cannot be split by another dispatcher. ----
@@ -196,15 +204,45 @@ const overlap = (env: Env, id: string | string[], assignee: string, slot: { star
   values: [employeeWorkspace(env), ...excluded, who.value, isoDay(slot.startTs - LOOKBACK), slot.endTs, slot.startTs, ...(repairs ? [share!.own] : []), ...(meets ? [end, slot.startTs] : [])],
  }
 }
-export function slotFree(env: Env, id: string | string[], assignee: string, slot: { startTs: number; endTs: number; allDay?: boolean } | null, share?: Share): Condition {
+/** The people of this crew who are already on another job in that slot, with another crew or by their own name (owner rule 2026-12-31). Crew
+ *  work takes the whole day: an installation shares it with nothing, a repair with other repairs up to the limit, counted for the person over
+ *  all their crews. Other visits only need the hour, but not on a day with crew work, whatever hour that is written for. The same AccuLynx
+ *  job through two crews is one job. */
+const personBusy = (env: Env, id: string | string[], slot: { startTs: number; endTs: number; allDay?: boolean }, shared: Shared): Condition => {
+  const tz = timezone(env); const day = (ts: number) => Temporal.Instant.fromEpochMilliseconds(ts * 1000).toZonedDateTimeISO(tz).toPlainDate()
+  const first = day(slot.startTs); const last = day(slot.endTs - 1); const midnight = (date: Temporal.PlainDate) => date.toZonedDateTime({ timeZone: tz }).epochMilliseconds / 1000
+  const gap = shared.crewWork || slot.allDay ? 0 : BUFFER_MINUTES * 60
+  const spans = shared.crewWork ? Array.from({ length: first.until(last).days + 1 }, (_, i) => [midnight(first.add({ days: i })), midnight(first.add({ days: i + 1 }))]) : [[slot.startTs, slot.endTs, midnight(first), midnight(last.add({ days: 1 }))]]
+  const edge = (at: number) => `json_extract(y.value,'$[${at}]')${at ? '+' : '-'}(CASE WHEN s.is_all_day=1 THEN 0 ELSE ${gap} END)`
+  // Crew work that is there already takes its whole day too.
+  const until = (at: number) => (shared.crewWork ? edge(at) : `(CASE WHEN s.service IN ('${CREW_WORK.join("','")}') THEN json_extract(y.value,'$[${at + 2}]') ELSE ${edge(at)} END)`)
+  const on = (column: number) => `FROM ${SCHEDULE} s WHERE s.workspace_id=? AND s.id NOT IN (SELECT value FROM json_each(?)) AND s.status<>'Canceled' AND s.start_at>=? AND s.start_ts<${until(1)} AND s.end_ts>${until(0)}
+    AND (?='' OR COALESCE(s.acculynx_job_id,'')<>?) AND EXISTS (SELECT 1 FROM json_each(json_extract(p.value,'$[${column}]')) k WHERE instr(s.crews,','||k.value||',')>0)`
+  const values = [employeeWorkspace(env), JSON.stringify([id].flat()), isoDay(slot.startTs - LOOKBACK), shared.own, shared.own]; const repair = shared.crewWork && shared.limit !== null
+  const lists = [JSON.stringify(spans), JSON.stringify(shared.people.map((person) => [person.name, person.others, person.all]))]; const from = "SELECT json_extract(y.value,'$[0]') AS day, json_extract(p.value,'$[0]') AS person, %s FROM json_each(?) y, json_each(?) p"
+  // `%s` names the entry that is in the way: the one that is not a repair first.
+  const other = `(SELECT s.id ${on(1)}${repair ? " AND NOT (s.service='Repair' AND s.acculynx_job_id IS NOT NULL)" : ''} ORDER BY s.start_ts LIMIT 1)`
+  if (!repair) return { sql: `SELECT * FROM (${from.replace('%s', `${other} AS entry, 0 AS full`)}) WHERE entry IS NOT NULL`, values: [...values, ...lists] }
+  return { sql: `SELECT day, person, COALESCE(block, near) AS entry, block IS NULL AS full FROM (${from.replace('%s', `${other} AS block, (SELECT s.id ${on(1)} ORDER BY s.start_ts LIMIT 1) AS near, (SELECT COUNT(DISTINCT COALESCE(s.acculynx_job_id,s.id)) ${on(2)} AND s.service='Repair') AS repairs`)}) WHERE block IS NOT NULL OR (near IS NOT NULL AND repairs>=?)`, values: [...values, ...values, ...values, ...lists, shared.limit] }
+}
+export function slotFree(env: Env, id: string | string[], assignee: string, slot: { startTs: number; endTs: number; allDay?: boolean } | null, share?: Share, shared?: Shared): Condition {
   if (!slot || !assigneeKey(assignee)) return ALWAYS
+  if (shared?.people.length) { const busy = personBusy(env, id, slot, shared); return both(slotFree(env, id, assignee, slot, share), { sql: `NOT EXISTS (${busy.sql})`, values: busy.values }) }
   const clash = overlap(env, id, assignee, slot, share); const free = { sql: `NOT EXISTS (${clash.sql.replace('%s', '1')})`, values: clash.values }
   if (!share) return free
   const full = fullDays(env, id, assignee, share); return both(free, { sql: `NOT EXISTS (${full.sql})`, values: full.values })
 }
 
 /** Why a save was refused; a job in a department the caller cannot see stays anonymous. */
-export async function clashMessage(env: Env, id: string | string[], assignee: string, slot: { startTs: number; endTs: number; allDay?: boolean }, visible: (department: string) => boolean, share?: Share) {
+export async function clashMessage(env: Env, id: string | string[], assignee: string, slot: { startTs: number; endTs: number; allDay?: boolean }, visible: (department: string) => boolean, share?: Share, shared?: Shared): Promise<string | null> {
+  if (shared?.people.length) {
+    const own = await clashMessage(env, id, assignee, slot, visible, share); if (own) return own
+    const busy = personBusy(env, id, slot, shared); const taken = await env.CALENDAR_DB.prepare(`${busy.sql} LIMIT 1`).bind(...busy.values).first<{ day: number; person: string; entry: string; full: number }>()
+    const entry = taken && await findScheduled(env, taken.entry); if (!entry) return null
+    const job = jobFromRow(entry, timezone(env)); const date = shared.crewWork || CREW_WORK.includes(job.service) ? Temporal.Instant.fromEpochMilliseconds(taken.day * 1000).toZonedDateTimeISO(timezone(env)).toPlainDate().toString() : job.date
+    const by = assigneeKey(job.assignee) === assigneeKey(taken.person) ? '' : ` with ${job.assignee}`
+    return `${taken.person} is already on ${visible(entry.department_key) ? job.title : 'another job'}${by} on ${formatDate(date, { weekday: 'short' })} ${Number(date.slice(5, 7))}/${Number(date.slice(8))}${job.allDay || shared.crewWork || CREW_WORK.includes(job.service) ? '' : `, ${clock(job.time)} to ${clock((job.time + job.minutes) % 1440)}`}. ${taken.full ? `One person can have ${shared.limit === 1 ? '1 repair' : `${shared.limit} repairs`} a day. ` : ''}Somebody on two crews can't be on two jobs the same day. Pick another day or crew.`
+  }
   const clash = overlap(env, id, assignee, slot, share)
   const row = await env.CALENDAR_DB.prepare(`${clash.sql.replace('%s', '*')} ORDER BY s.start_ts LIMIT 1`).bind(...clash.values).first<ScheduleRow>()
   if (!row && share) {

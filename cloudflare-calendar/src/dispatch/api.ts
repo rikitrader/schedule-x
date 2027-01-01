@@ -10,6 +10,7 @@ import { draftFromMessage } from './intake'
 import { ACCULYNX_JOB_ID, checkMaterial, needsMaterialCheck, type MaterialCheck } from './material'
 import { CLOSEOUT, SEARCH_DAYS, SERVICES, STATUSES, assigneeKey, cleanAssignee, clock, guessService, nameKey, nextOpening, redactMoney, shortDate, streetKey, type Busy, type Closeout, type Job, type Opening, type Service, type Status } from './rules'
 import { offDayReason } from './work-calendar'
+import { heldVisit, PEOPLE_UNREAD, sharedOf, visitDays } from './people'
 import * as store from './store'
 
 // WCPR dispatch board API (BRAND_KIT=wcpr only). Same department permissions as /api/events.
@@ -282,7 +283,10 @@ async function save(request: Request, env: Env, ctx: ExecutionContext, principal
     const held = slot ?? (row ? { startTs: row.start_ts, endTs: row.end_ts, allDay: row.is_all_day === 1 } : null)
     // Old back-to-back bookings stay editable: only a new time, a new person or a restored job has to find room.
     const needsRoom = status !== 'Canceled' && (slot !== null || assignee !== before?.assignee || before?.status === 'Canceled')
-    const free = store.both(store.slotFree(env, jobId, assignee, needsRoom ? held : null, share), waiting ? store.requestUnchanged(env, waiting) : store.ALWAYS)
+    const shared = needsRoom && held && assignee ? await sharedOf(env, assignee, service, job.acculynxJobId, share?.limit) : undefined; if (shared === null) return error(PEOPLE_UNREAD, 503)
+    if (shared?.driver) return error(shared.driver, 409)
+    if (shared) { const tentative = await heldVisit(env, assignee, service, job.acculynxJobId, visitDays(timing ?? scheduleOf(before!))); if (tentative) return error(tentative, 409) }
+    const free = store.both(store.slotFree(env, jobId, assignee, needsRoom ? held : null, share, shared ?? undefined), waiting ? store.requestUnchanged(env, waiting) : store.ALWAYS)
     if (gated) {
       const kind = status === 'Canceled' ? (row && before!.status !== 'Canceled' ? 'cancel' : null) : !row || before!.status === 'Canceled' ? 'book' : 'move'
       // Any change that touches the schedule or what makes the job production (crew, service, department, AccuLynx link),
@@ -291,7 +295,7 @@ async function save(request: Request, env: Env, ctx: ExecutionContext, principal
         || (job.acculynxJobId ?? null) !== (before!.acculynxJobId ?? null) || wasProduction !== isNowProduction)
       if (kind === 'cancel' || kind === 'book' || moves) {
         // A crew clash is answered now; Work Orders only sees changes that could be applied.
-        if (kind !== 'cancel' && needsRoom && held && assignee) { const clash = await store.clashMessage(env, jobId, assignee, held, (key) => roleAtLeast(principal.roles.get(key), 'operator'), share); if (clash) return error(clash, 409) }
+        if (kind !== 'cancel' && needsRoom && held && assignee) { const clash = await store.clashMessage(env, jobId, assignee, held, (key) => roleAtLeast(principal.roles.get(key), 'operator'), share, shared ?? undefined); if (clash) return error(clash, 409) }
         const schedule = timing && kind !== 'cancel' ? { date: timing.date, days: timing.days, time: timing.time, minutes: timing.minutes } : scheduleOf(before!)
         const answer = await hold(env, principal, { kind: kind!, before, job, schedule, source: input.source, reason: input.reason, eventId: row?.id ?? null, gates, offDay: offDay || rule ? input.offDay ?? null : null }, now); if (answer) return answer; logged = kind === 'cancel'
       }
@@ -299,7 +303,7 @@ async function save(request: Request, env: Env, ctx: ExecutionContext, principal
     if (ask) return error('It is already on the calendar for that day and time, so there is nothing to change.', 409)
     ok = row ? await store.updateEvent(env, row, job, slot, free, now) : await store.createEvent(env, job, slot!, free, now)
     if (!ok && logged) ok = await onLatest(env, jobId, (latest) => store.updateEvent(env, latest, onTop(latest), slot, free, now))
-    if (!ok && needsRoom && held && assignee) { const clash = await store.clashMessage(env, jobId, assignee, held, (key) => roleAtLeast(principal.roles.get(key), 'operator'), share); if (clash) return error(clash, 409) }
+    if (!ok && needsRoom && held && assignee) { const clash = await store.clashMessage(env, jobId, assignee, held, (key) => roleAtLeast(principal.roles.get(key), 'operator'), share, shared ?? undefined); if (clash) return error(clash, 409) }
   }
   if (!ok) return changed()
   if (row && status === 'Canceled' && before!.status !== 'Canceled') await clearForCanceled(env, jobId, now)
